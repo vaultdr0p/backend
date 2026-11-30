@@ -636,3 +636,196 @@ func Test_Indexer_Run_aSummaryUpdateWithARowIsNotCounted(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, result.SummaryUpdatesMissed)
 }
+
+// Test_Indexer_Run_aSparseWindowWiderThanOneScanDoesNotSnapshotPrematurely
+// reproduces the live bug behind the snapshot row that was wrongly created
+// for CDJGWM7I3L4MJJ673AW2O5GX35Y7Z2DKPMGE4HWZFIMXMTI7KECWF2TN on the vault's
+// first ever indexer run.
+//
+// Real `getEvents` calls are capped at 10,000 ledgers scanned per request
+// (stellar-rpc's documented LedgerScanLimit), independent of the event-count
+// Limit. A freshly deployed vault's `initialized` event sits near "now", at
+// the top of the ~120,960-ledger retention window, far above the first
+// 10,000-ledger slice from the floor. That first call finds nothing, and
+// `runBatch`'s "short page means the window end was reached" heuristic
+// mistakes an empty *slice* for an empty *window*: `Run` stops after a single
+// batch, `reachedTip` is set, and `snapshotIfMissing` runs — even though the
+// scan has covered barely 8% of the window and the `initialized` event is
+// still ahead, undiscovered. design §10.4's rule ("an initialized event
+// inside the window always wins") is violated.
+func Test_Indexer_Run_aSparseWindowWiderThanOneScanDoesNotSnapshotPrematurely(t *testing.T) {
+	const (
+		oldest     = 1
+		latest     = 120_961      // the default retained window width, +1
+		initLedger = latest - 100 // near "now" — a vault deployed moments ago
+	)
+
+	events := []protocol.EventInfo{
+		eventAt(initLedger, 1, "initialized", adminAddress,
+			fmt.Sprintf(`{"map":[{"key":{"symbol":"deadline"},"val":{"u64":"%d"}},`+
+				`{"key":{"symbol":"token"},"val":{"address":"%s"}}]}`, testDeadline, tokenContractID)),
+	}
+
+	rpcClient := &fakeRPC{
+		oldestLedger:       oldest,
+		latestLedger:       latest,
+		events:             events,
+		contract:           defaultContract(),
+		scanLedgersPerCall: 10_000,
+	}
+	ctx, models, indexer, _ := newSnapshotIndexerTest(t, rpcClient)
+
+	result, err := indexer.Run(ctx)
+	require.NoError(t, err)
+
+	// The initialized event is inside the window and must win through the
+	// normal event path. Correct paging reaches it in ~13 10,000-ledger
+	// slices, comfortably inside the one run's maxBatchesPerRun (20) budget,
+	// so this resolves within a single Run call: no snapshot, and a row
+	// that exists because the event was read, not invented from the
+	// contract.
+	assert.NotEqual(t, SnapshotTaken, result.Snapshot,
+		"the initialized event is inside the window; the event path must create the row, not a snapshot")
+	assert.Empty(t, rpcClient.simulations, "no contract read should ever have been needed")
+
+	state, err := models.Vault.GetState(ctx, models.DBConnectionPool, vaultContractID)
+	require.NoError(t, err, "the initialized event, once reached, must have created the row")
+	assert.Equal(t, data.VaultStateSourceEvents, state.Source)
+	assert.False(t, result.Degraded)
+}
+
+// Test_Indexer_Run_aWindowWiderThanTheBatchBudgetDoesNotSnapshotEarly covers
+// the other half of the fix: correct paging (closing the scan-cap gap) must
+// not defeat the existing maxBatchesPerRun safety valve. A window wide
+// enough to need more than maxBatchesPerRun scan-cap-sized slices — here,
+// 220,000 ledgers at 10,000 per call needs 22, against a budget of 20 — still
+// leaves the last ~12,000+ ledgers, and the initialized event sitting in
+// them, unscanned at the end of one run. That must not be close enough to
+// the tip to snapshot.
+func Test_Indexer_Run_aWindowWiderThanTheBatchBudgetDoesNotSnapshotEarly(t *testing.T) {
+	const (
+		oldest     = 1
+		latest     = 220_000
+		initLedger = latest - 6_000 // in the last ~12,000 ledgers, well short of what 20 batches of 10,000 reach
+	)
+
+	events := []protocol.EventInfo{
+		eventAt(initLedger, 1, "initialized", adminAddress,
+			fmt.Sprintf(`{"map":[{"key":{"symbol":"deadline"},"val":{"u64":"%d"}},`+
+				`{"key":{"symbol":"token"},"val":{"address":"%s"}}]}`, testDeadline, tokenContractID)),
+	}
+
+	rpcClient := &fakeRPC{
+		oldestLedger:       oldest,
+		latestLedger:       latest,
+		events:             events,
+		contract:           defaultContract(),
+		scanLedgersPerCall: getEventsLedgerScanCap,
+	}
+	ctx, models, indexer, _ := newSnapshotIndexerTest(t, rpcClient)
+
+	result, err := indexer.Run(ctx)
+	require.NoError(t, err)
+
+	// 20 batches of 10,000 reach ledger 200,000, leaving the event (at
+	// 214,000) and the real tip (220,000) both still ahead — 20,000 ledgers
+	// away, far outside tipProximityLedgers. The batch budget, not "nothing
+	// more to return", is why this run stops.
+	assert.Len(t, rpcClient.requests, 1+maxBatchesPerRun, "the window probe, then every batch in the budget")
+	assert.Equal(t, SnapshotNotNeeded, result.Snapshot,
+		"the scanned position is still ~20,000 ledgers from the tip; a snapshot here would be at least as premature as the live bug")
+	assert.Empty(t, rpcClient.simulations)
+
+	_, err = models.Vault.GetState(ctx, models.DBConnectionPool, vaultContractID)
+	assert.ErrorIs(t, err, data.ErrRecordNotFound, "the event has not been reached yet, by either path")
+}
+
+// Test_Indexer_Run_snapshotsExactlyAtTheTipProximityBoundary pins the exact
+// boundary tipProximityLedgers draws. 20 batches of getEventsLedgerScanCap
+// (the full maxBatchesPerRun budget) land the scan precisely
+// tipProximityLedgers short of the tip; one ledger further and the 20th
+// batch would have to ask for a 21st, which the budget does not allow.
+func Test_Indexer_Run_snapshotsExactlyAtTheTipProximityBoundary(t *testing.T) {
+	// Pinned directly, not derived from the constants below: this and the
+	// next test assume these exact values. If either constant changes, the
+	// numbers here must be updated deliberately, not silently track it.
+	require.Equal(t, uint32(10_000), getEventsLedgerScanCap)
+	require.Equal(t, uint32(24), tipProximityLedgers)
+	require.Equal(t, 20, maxBatchesPerRun)
+
+	latest := uint32(maxBatchesPerRun)*getEventsLedgerScanCap + tipProximityLedgers
+	rpcClient := &fakeRPC{
+		oldestLedger:       1,
+		latestLedger:       latest,
+		contract:           defaultContract(),
+		scanLedgersPerCall: getEventsLedgerScanCap,
+	}
+	ctx, models, indexer, _ := newSnapshotIndexerTest(t, rpcClient)
+
+	result, err := indexer.Run(ctx)
+	require.NoError(t, err)
+
+	assert.Len(t, rpcClient.requests, 1+maxBatchesPerRun, "exactly the full budget, no more and no fewer")
+	assert.Equal(t, SnapshotTaken, result.Snapshot,
+		"the scan reached exactly tipProximityLedgers short of the tip within the run's own batch budget — "+
+			"close enough must mean close enough, or an initialized event sitting in that last sliver "+
+			"would never get the chance it is owed")
+
+	_, err = models.Vault.GetState(ctx, models.DBConnectionPool, vaultContractID)
+	require.NoError(t, err)
+}
+
+// Test_Indexer_Run_oneLedgerPastTheBoundaryNeedsAnotherTick is the same
+// setup, one ledger wider: the 20th batch still measures
+// tipProximityLedgers+1 short of the tip, which is not close enough, so it
+// asks to keep going — but the budget is already spent. No snapshot this
+// tick; the next tick's 21st batch (now within its own fresh budget) would
+// close the remaining ledger.
+func Test_Indexer_Run_oneLedgerPastTheBoundaryNeedsAnotherTick(t *testing.T) {
+	latest := uint32(maxBatchesPerRun)*getEventsLedgerScanCap + tipProximityLedgers + 1
+	rpcClient := &fakeRPC{
+		oldestLedger:       1,
+		latestLedger:       latest,
+		contract:           defaultContract(),
+		scanLedgersPerCall: getEventsLedgerScanCap,
+	}
+	ctx, models, indexer, _ := newSnapshotIndexerTest(t, rpcClient)
+
+	result, err := indexer.Run(ctx)
+	require.NoError(t, err)
+
+	assert.Len(t, rpcClient.requests, 1+maxBatchesPerRun, "the probe, then the full budget — still one ledger short")
+	assert.Equal(t, SnapshotNotNeeded, result.Snapshot,
+		"one ledger past the boundary must cost another tick, not be rounded down to \"close enough\"")
+
+	_, err = models.Vault.GetState(ctx, models.DBConnectionPool, vaultContractID)
+	assert.ErrorIs(t, err, data.ErrRecordNotFound)
+}
+
+// Test_Indexer_Run_anEmptyCursorFarFromTheTipDoesNotSnapshot documents why
+// the proximity gate is checked explicitly in Run, not only inferred from
+// runBatch's own "more" signal. If a call ever returns an empty cursor
+// while genuinely far from the tip — a documented-but-unconfirmed shape for
+// "zero events ever matched" — runBatch cannot measure how far it actually
+// got (there is no cursor to read a ledger from), and must not claim
+// progress it cannot prove. The explicit check in Run, against the
+// resume point untouched by that call, is what still catches it.
+func Test_Indexer_Run_anEmptyCursorFarFromTheTipDoesNotSnapshot(t *testing.T) {
+	rpcClient := &fakeRPC{
+		oldestLedger:           1,
+		latestLedger:           120_000,
+		contract:               defaultContract(),
+		emptyCursorOnNoMatches: true,
+	}
+	ctx, models, indexer, _ := newSnapshotIndexerTest(t, rpcClient)
+
+	result, err := indexer.Run(ctx)
+	require.NoError(t, err)
+
+	assert.Equal(t, SnapshotNotNeeded, result.Snapshot,
+		"an empty cursor proves nothing about how far the scan reached; it must not be read as reaching the tip")
+	assert.Empty(t, rpcClient.simulations)
+
+	_, err = models.Vault.GetState(ctx, models.DBConnectionPool, vaultContractID)
+	assert.ErrorIs(t, err, data.ErrRecordNotFound)
+}
