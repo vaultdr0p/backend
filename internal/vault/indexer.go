@@ -165,6 +165,10 @@ const (
 	SnapshotDiscarded SnapshotOutcome = "discarded"
 	// SnapshotFailed: the read failed; the failure is recorded for backoff.
 	SnapshotFailed SnapshotOutcome = "failed"
+	// SnapshotRefreshed: an existing summary was overwritten from contract
+	// state after a retention gap, correcting totals a delta-only event
+	// cannot.
+	SnapshotRefreshed SnapshotOutcome = "refreshed"
 )
 
 // LagLedgers is how far behind the chain tip indexing is. This is the value
@@ -208,6 +212,10 @@ func (idx *Indexer) Run(ctx context.Context) (*Result, error) {
 		LastLedger:   state.LastLedger,
 		LatestLedger: window.Latest,
 		Degraded:     state.Status == data.VaultIndexerStatusDegraded,
+	}
+
+	if err := idx.refreshStateAfterGap(ctx, state, &result); err != nil {
+		return nil, err
 	}
 
 	// reachedTip is true only when RPC had nothing more to return. A run that
@@ -358,6 +366,97 @@ func (idx *Indexer) snapshotIfMissing(ctx context.Context, window ledgerWindow, 
 		idx.contractID, snapshot.Ledger, reason)
 	result.Snapshot = SnapshotTaken
 	result.Degraded = true
+	return nil
+}
+
+// refreshStateAfterGap corrects vault_state after a retention gap, for the
+// same reason snapshotIfMissing creates it: claimed, cancelled and withdrawn
+// events apply only a *delta* (ApplyClaim, ApplyCancellation,
+// ApplyWithdrawal), so once a gap drops a `registered` event from the base
+// those deltas land on, the resulting total is wrong — and nothing in the
+// event path ever re-reads the contract to correct it (docs/VAULT_DESIGN.md
+// §2.6). This is the write side of that: an absolute re-read, which discards
+// whatever wrong total was there rather than nudging it.
+//
+// It runs on every tick a gap is outstanding, not only the one that detected
+// it, under the same backoff as the summary bootstrap (§10.6): a failed
+// attempt is retried on the next run rather than tried once and forgotten.
+// The trigger is `vault_state.bootstrap_ledger` lagging the gap's own end —
+// not a one-shot flag — so it is naturally idempotent: a successful refresh
+// always reads at or after the current moment, which is always at or past
+// `gap_to_ledger`, so the condition goes false until a *later* gap moves
+// `gap_to_ledger` forward again.
+//
+// Degraded status and the gap bounds are left untouched: the history before
+// the gap is still unrecoverable, and this only makes the summary's totals
+// correct again, not the claim that nothing was missed.
+func (idx *Indexer) refreshStateAfterGap(ctx context.Context, state *data.VaultIndexerState, result *Result) error {
+	if state.Status != data.VaultIndexerStatusDegraded || state.GapToLedger == nil {
+		return nil
+	}
+
+	pool := idx.models.DBConnectionPool
+
+	vaultState, err := idx.models.Vault.GetState(ctx, pool, idx.contractID)
+	if errors.Is(err, data.ErrRecordNotFound) {
+		// No summary exists yet; that is snapshotIfMissing's job, not this
+		// one's.
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("checking the vault summary before a post-gap refresh: %w", err)
+	}
+	if vaultState.BootstrapLedger != nil && *vaultState.BootstrapLedger >= *state.GapToLedger {
+		// Already refreshed at or past this gap's end.
+		return nil
+	}
+
+	now := idx.now()
+	if state.SnapshotNextAttemptAt != nil && now.Before(*state.SnapshotNextAttemptAt) {
+		result.Snapshot = SnapshotDeferred
+		return nil
+	}
+
+	snapshot, err := ReadContractSnapshot(ctx, idx.rpcClient, idx.contractID)
+	if err != nil {
+		category := data.SnapshotErrorSimulationFailed
+		var snapErr *SnapshotError
+		if errors.As(err, &snapErr) {
+			category = snapErr.Category
+		}
+		next := now.Add(SnapshotBackoff(state.SnapshotAttempts + 1))
+		log.Ctx(ctx).Warnf("vault %s: post-gap summary refresh failed (%s), next attempt at %s: %v",
+			idx.contractID, category, next.UTC().Format(time.RFC3339), err)
+		if recErr := idx.models.Vault.RecordSnapshotFailure(ctx, pool, idx.contractID, category, next); recErr != nil {
+			return fmt.Errorf("recording the post-gap refresh failure: %w", recErr)
+		}
+		result.Snapshot = SnapshotFailed
+		return nil
+	}
+
+	err = db.RunInTransaction(ctx, pool, nil, func(dbTx db.DBTransaction) error {
+		if refreshErr := idx.models.Vault.RefreshStateFromSnapshot(ctx, dbTx, data.VaultState{
+			ContractID:     idx.contractID,
+			AdminAddress:   snapshot.Admin,
+			TokenAddress:   snapshot.Token,
+			Deadline:       snapshot.Deadline,
+			TotalAllocated: snapshot.TotalAllocated,
+			TotalClaimed:   snapshot.TotalClaimed,
+			Balance:        snapshot.Balance,
+			SnapshotLedger: int32(snapshot.Ledger),
+		}); refreshErr != nil {
+			return fmt.Errorf("refreshing the vault summary: %w", refreshErr)
+		}
+		return idx.models.Vault.ClearSnapshotBackoff(ctx, dbTx, idx.contractID)
+	})
+	if err != nil {
+		return fmt.Errorf("writing the post-gap vault summary refresh: %w", err)
+	}
+
+	log.Ctx(ctx).Warnf(
+		"vault %s: summary refreshed from contract state at ledger %d after a retention gap ending at ledger %d",
+		idx.contractID, snapshot.Ledger, *state.GapToLedger)
+	result.Snapshot = SnapshotRefreshed
 	return nil
 }
 

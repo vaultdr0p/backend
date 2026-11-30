@@ -829,3 +829,173 @@ func Test_Indexer_Run_anEmptyCursorFarFromTheTipDoesNotSnapshot(t *testing.T) {
 	_, err = models.Vault.GetState(ctx, models.DBConnectionPool, vaultContractID)
 	assert.ErrorIs(t, err, data.ErrRecordNotFound)
 }
+
+// ---------------------------------------------------------------------------
+// Refreshing the summary after a gap
+// ---------------------------------------------------------------------------
+
+// Test_Indexer_Run_aClaimAfterAGapIsCorrectedByARefreshFromTheContract is the
+// live failure mode behind §2.6's refresh step: claimed, cancelled and
+// withdrawn events apply only a *delta* (ApplyClaim, ApplyCancellation,
+// ApplyWithdrawal) on top of whatever total_allocated already is. Once a
+// retention gap drops a `registered` event from that base, the delta lands on
+// an already-wrong number, and nothing in the event path alone ever corrects
+// it — ReadContractSnapshot was, before this fix, only ever called from
+// snapshotIfMissing, which is a no-op whenever a vault_state row already
+// exists. refreshStateAfterGap closes that: once a gap is recorded, it
+// re-reads the contract's own totals and overwrites vault_state with them.
+func Test_Indexer_Run_aClaimAfterAGapIsCorrectedByARefreshFromTheContract(t *testing.T) {
+	// Run 1: a clean start. Admin registers 3,000,000 for recipientAddress.
+	contract := defaultContract()
+	rpcClient := &fakeRPC{
+		oldestLedger: 900,
+		latestLedger: 1100,
+		contract:     contract,
+		events: []protocol.EventInfo{
+			initializedAt(),
+			fundedAt(1001, "30000000", "30000000"),
+			registeredAt(1002, 1, recipientAddress, "3000000", "3000000"),
+		},
+	}
+	ctx, models, indexer, _ := newSnapshotIndexerTest(t, rpcClient)
+
+	_, err := indexer.Run(ctx)
+	require.NoError(t, err)
+
+	state, err := models.Vault.GetState(ctx, models.DBConnectionPool, vaultContractID)
+	require.NoError(t, err)
+	require.Equal(t, "3000000", state.TotalAllocated.String())
+	assert.Empty(t, rpcClient.simulations, "the initialized event already seeded the summary; no contract read was needed yet")
+
+	// Time passes. The indexer was stuck, and by the time it resumes, RPC's
+	// retention floor has moved past a *second* registration — for
+	// otherRecipient, 10,000,000 — that was never read. otherRecipient later
+	// claims it; only the claim survives RPC retention, so on-chain this
+	// leaves otherRecipient's allocation fully claimed (netting to zero
+	// allocated) and recipientAddress's 3,000,000 still pending: true
+	// total_allocated = 3,000,000, true total_claimed = 10,000,000.
+	require.NoError(t, models.Vault.AdvanceCursor(ctx, models.DBConnectionPool, vaultContractID, "", 1005))
+	rpcClient.oldestLedger = 1050
+	rpcClient.latestLedger = 1200
+	rpcClient.events = append(rpcClient.events, settledAt(1060, "claimed", otherRecipient, "10000000"))
+	contract.allocated = big.NewInt(3_000_000)
+	contract.claimed = big.NewInt(10_000_000)
+	contract.ledger = 1200
+
+	result, err := indexer.Run(ctx)
+	require.NoError(t, err, "a gap must never surface as an error")
+	assert.True(t, result.Degraded)
+	assert.Equal(t, 1, result.Anomalies, "the claim finds no allocation row for otherRecipient — the gap is at least visible there")
+	assert.Equal(t, SnapshotRefreshed, result.Snapshot)
+
+	// The naive delta path would apply -10,000,000 to a base that never
+	// carried otherRecipient's allocation, clamping to 0 and undercounting
+	// recipientAddress's own pending 3,000,000. The refresh instead overwrites
+	// with the contract's own true totals.
+	state, err = models.Vault.GetState(ctx, models.DBConnectionPool, vaultContractID)
+	require.NoError(t, err)
+	assert.Equal(t, "3000000", state.TotalAllocated.String())
+	assert.Equal(t, "10000000", state.TotalClaimed.String())
+	assert.Equal(t, data.VaultStateSourceSnapshot, state.Source)
+	require.NotNil(t, state.BootstrapLedger)
+	assert.Equal(t, int32(1200), *state.BootstrapLedger)
+
+	indexerState, err := models.Vault.GetIndexerState(ctx, models.DBConnectionPool, vaultContractID)
+	require.NoError(t, err)
+	assert.Equal(t, data.VaultIndexerStatusDegraded, indexerState.Status, "the gap itself is still true and still reported")
+	require.NotNil(t, indexerState.GapFromLedger)
+	assert.Equal(t, int32(1006), *indexerState.GapFromLedger)
+
+	// And it does not keep re-reading the contract on every later run once
+	// refreshed past this gap.
+	simsBefore := len(rpcClient.simulations)
+	_, err = indexer.Run(ctx)
+	require.NoError(t, err)
+	assert.Len(t, rpcClient.simulations, simsBefore, "already refreshed past this gap; nothing left to correct")
+}
+
+// Test_Indexer_Run_aFailedPostGapRefreshRetriesUnderBackoff proves the three
+// things a refresh failure must do: leave the vault degraded (the gap is
+// real either way), leave vault_state completely untouched rather than
+// half-written, and retry on a later run rather than only on the run that
+// detected the gap.
+func Test_Indexer_Run_aFailedPostGapRefreshRetriesUnderBackoff(t *testing.T) {
+	rpcClient := &fakeRPC{
+		oldestLedger: 900,
+		latestLedger: 1100,
+		events: []protocol.EventInfo{
+			initializedAt(),
+			fundedAt(1001, "30000000", "30000000"),
+			registeredAt(1002, 1, recipientAddress, "3000000", "3000000"),
+		},
+		// no contract yet: the refresh attempt finds RPC unreachable.
+	}
+	ctx, models, indexer, clock := newSnapshotIndexerTest(t, rpcClient)
+
+	_, err := indexer.Run(ctx)
+	require.NoError(t, err)
+	before, err := models.Vault.GetState(ctx, models.DBConnectionPool, vaultContractID)
+	require.NoError(t, err)
+
+	require.NoError(t, models.Vault.AdvanceCursor(ctx, models.DBConnectionPool, vaultContractID, "", 1005))
+	rpcClient.oldestLedger = 1050
+	rpcClient.latestLedger = 1200
+
+	result, err := indexer.Run(ctx)
+	require.NoError(t, err, "an RPC failure during the refresh never fails the run")
+	assert.Equal(t, SnapshotFailed, result.Snapshot)
+
+	after, err := models.Vault.GetState(ctx, models.DBConnectionPool, vaultContractID)
+	require.NoError(t, err)
+	assert.Equal(t, before.TotalAllocated.String(), after.TotalAllocated.String(), "no partial write on failure")
+	assert.Equal(t, data.VaultStateSourceEvents, after.Source, "the row is unchanged, not half-overwritten")
+
+	indexerState, err := models.Vault.GetIndexerState(ctx, models.DBConnectionPool, vaultContractID)
+	require.NoError(t, err)
+	assert.Equal(t, data.VaultIndexerStatusDegraded, indexerState.Status, "still degraded after a failed refresh")
+	assert.Equal(t, 1, indexerState.SnapshotAttempts)
+	require.NotNil(t, indexerState.SnapshotLastError)
+	assert.Equal(t, "rpc_unreachable", *indexerState.SnapshotLastError)
+	require.NotNil(t, indexerState.SnapshotNextAttemptAt)
+	assert.True(t, clock.now.Add(10*time.Second).Equal(*indexerState.SnapshotNextAttemptAt))
+
+	// Before the backoff elapses: no attempt at all.
+	calls := len(rpcClient.simulations)
+	clock.now = clock.now.Add(9 * time.Second)
+	result, err = indexer.Run(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, SnapshotDeferred, result.Snapshot)
+	assert.Len(t, rpcClient.simulations, calls)
+
+	// Once RPC recovers and the backoff elapses, a later run — not the one
+	// that first saw the gap — retries and succeeds.
+	rpcClient.contract = defaultContract()
+	clock.now = clock.now.Add(time.Second)
+	result, err = indexer.Run(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, SnapshotRefreshed, result.Snapshot)
+
+	final, err := models.Vault.GetState(ctx, models.DBConnectionPool, vaultContractID)
+	require.NoError(t, err)
+	assert.Equal(t, data.VaultStateSourceSnapshot, final.Source)
+	indexerState, err = models.Vault.GetIndexerState(ctx, models.DBConnectionPool, vaultContractID)
+	require.NoError(t, err)
+	assert.Equal(t, data.VaultIndexerStatusDegraded, indexerState.Status)
+	assert.Zero(t, indexerState.SnapshotAttempts)
+	assert.Nil(t, indexerState.SnapshotLastError)
+	assert.Nil(t, indexerState.SnapshotNextAttemptAt)
+}
+
+// Test_Indexer_Run_aHealthyVaultNeverAttemptsAPostGapRefresh guards the
+// trigger condition itself: a vault with no gap on record must never read
+// the contract on refreshStateAfterGap's account.
+func Test_Indexer_Run_aHealthyVaultNeverAttemptsAPostGapRefresh(t *testing.T) {
+	rpcClient := &fakeRPC{oldestLedger: 900, latestLedger: 1100, events: lifecycleEvents()}
+	ctx, _, indexer, _ := newSnapshotIndexerTest(t, rpcClient)
+
+	result, err := indexer.Run(ctx)
+	require.NoError(t, err)
+	assert.False(t, result.Degraded)
+	assert.NotEqual(t, SnapshotRefreshed, result.Snapshot)
+	assert.Empty(t, rpcClient.simulations)
+}

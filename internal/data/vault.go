@@ -488,6 +488,61 @@ func (m VaultModel) InsertSnapshotState(ctx context.Context, sqlExec db.SQLExecu
 	return rows == 1, nil
 }
 
+// RefreshStateFromSnapshot overwrites an existing vault summary from contract
+// state, correcting totals a retention gap has left wrong.
+//
+// claimed/cancelled and withdrawn events apply a *delta* (ApplyClaim,
+// ApplyCancellation, ApplyWithdrawal), so once a gap drops a registration
+// from the base those deltas are applied on top of, the resulting total is
+// wrong and no later event ever corrects it — only re-reading the absolute
+// value from the contract does. Unlike InsertSnapshotState, the row here is
+// required to already exist: this corrects an existing summary rather than
+// creating one, and bootstrap_ledger is set unconditionally rather than only
+// on first insert, so later events at or before it are still guarded by
+// applyStateUpdate's bootstrap_ledger check.
+func (m VaultModel) RefreshStateFromSnapshot(ctx context.Context, sqlExec db.SQLExecuter, state VaultState) error {
+	const query = `
+		UPDATE vault_state
+		SET admin_address    = $2,
+		    token_address    = $3,
+		    deadline         = $4,
+		    total_allocated  = $5,
+		    total_claimed    = $6,
+		    balance          = $7,
+		    snapshot_ledger  = $8,
+		    bootstrap_ledger = $8,
+		    source           = 'snapshot',
+		    refreshed_at     = NOW()
+		WHERE contract_id = $1`
+
+	result, err := sqlExec.ExecContext(ctx, query,
+		state.ContractID, state.AdminAddress, state.TokenAddress, state.Deadline,
+		state.TotalAllocated, state.TotalClaimed, state.Balance, state.SnapshotLedger)
+	if err != nil {
+		return fmt.Errorf("refreshing vault state for %s: %w", state.ContractID, err)
+	}
+	return requireOneRow(result, "refreshing vault state for "+state.ContractID)
+}
+
+// ClearSnapshotBackoff resets the snapshot retry state after a successful
+// contract read, whether that read bootstrapped a missing summary or
+// refreshed an existing one after a gap.
+func (m VaultModel) ClearSnapshotBackoff(ctx context.Context, sqlExec db.SQLExecuter, contractID string) error {
+	const query = `
+		UPDATE vault_indexer_state
+		SET snapshot_attempts = 0,
+		    snapshot_last_error = NULL,
+		    snapshot_next_attempt_at = NULL,
+		    updated_at = NOW()
+		WHERE contract_id = $1`
+
+	result, err := sqlExec.ExecContext(ctx, query, contractID)
+	if err != nil {
+		return fmt.Errorf("clearing vault %s snapshot backoff: %w", contractID, err)
+	}
+	return requireOneRow(result, "clearing vault "+contractID+" snapshot backoff")
+}
+
 // applyStateUpdate runs one event's UPDATE of vault_state and reports whether
 // it applied and whether a summary row existed at all.
 //
