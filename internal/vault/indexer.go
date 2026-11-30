@@ -524,6 +524,41 @@ func (idx *Indexer) resumePoint(ctx context.Context, window ledgerWindow) (*data
 		return state, nil
 	}
 
+	// The floor moved past the resume point before anything was actually
+	// scanned from it: no batch has ever committed since this position was
+	// chosen (last_indexed_at, set only by AdvanceCursor, is still NULL), the
+	// vault was never degraded for some other reason, and the drift is
+	// within the same tolerance tipProximityLedgers already allows for
+	// processing time elsewhere in this file (its own comment's measured
+	// testnet round-trips apply equally here — this is the same window
+	// drifting during the same kind of RPC round-trips, just observed from
+	// the floor end instead of the tip end).
+	//
+	// In that state last_ledger/start_ledger were never more than "where
+	// bootstrap happened to start," not a promise that anything before them
+	// had been examined. A vault cannot have had events before it existed,
+	// so re-basing to the new floor — exactly what bootstrap would choose if
+	// it ran right now — is correct; recording a gap here would claim
+	// recipients were lost in a span the vault could never have had any.
+	// Only a position that had already made real progress, or has been
+	// stuck for longer than normal processing jitter explains, is a genuine
+	// gap (below).
+	if state.Status == data.VaultIndexerStatusHealthy && state.LastIndexedAt == nil &&
+		window.Oldest-resumeFrom <= tipProximityLedgers {
+		log.Ctx(ctx).Infof(
+			"vault %s: retention floor moved to %d before any batch committed since bootstrap at %d; re-basing rather than recording a gap",
+			idx.contractID, window.Oldest, resumeFrom)
+
+		if err := idx.models.Vault.RebaseIndexerStart(ctx, idx.models.DBConnectionPool, idx.contractID, window.Oldest); err != nil {
+			return nil, fmt.Errorf("re-basing the vault indexer start: %w", err)
+		}
+		rebased, err := idx.models.Vault.GetIndexerState(ctx, idx.models.DBConnectionPool, idx.contractID)
+		if err != nil {
+			return nil, fmt.Errorf("re-reading the vault indexer state after re-basing: %w", err)
+		}
+		return rebased, nil
+	}
+
 	// Events were emitted in [resumeFrom, window.Oldest-1] that RPC can no
 	// longer serve. Since the event log is the only way to discover
 	// recipients, the identity of anyone registered in that span is
