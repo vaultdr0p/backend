@@ -49,6 +49,19 @@ type fakeRPC struct {
 	contract *fakeContract
 	// simulations records every simulated read.
 	simulations []simulatedCall
+
+	// scanLedgersPerCall, when set, bounds how many ledgers forward from the
+	// resume point a single GetEvents call scans before returning — matching
+	// the real server's documented per-request ledger-scan cap (10,000, per
+	// the stellar-rpc changelog), which is independent of the event-count
+	// Limit. Zero (the default) leaves every other test's behaviour
+	// unchanged: an unbounded scan straight to latestLedger.
+	//
+	// This is what lets a short or empty page happen *without* the scan
+	// having reached the window's real end — the gap the production "short
+	// page means the window end was reached" heuristic in runBatch does not
+	// account for.
+	scanLedgersPerCall uint32
 }
 
 func (f *fakeRPC) GetLatestLedgerSequence(context.Context) (uint32, error) {
@@ -77,10 +90,29 @@ func (f *fakeRPC) GetEvents(_ context.Context, request protocol.GetEventsRequest
 		limit = 100
 	}
 
+	// scanEnd is how far this single call scans before it must stop and
+	// return, regardless of how many events (if any) it found. Unbounded by
+	// default; capped when scanLedgersPerCall models the real per-request
+	// ledger-scan limit.
+	scanEnd := f.latestLedger
+	if f.scanLedgersPerCall > 0 {
+		from := request.StartLedger
+		if request.Pagination != nil && request.Pagination.Cursor != nil {
+			from = request.Pagination.Cursor.Ledger + 1
+		}
+		if bound := from + f.scanLedgersPerCall - 1; bound < scanEnd {
+			scanEnd = bound
+		}
+	}
+
 	var selected []protocol.EventInfo
 	for _, event := range f.events {
 		if !f.serves(request, event) {
 			continue
+		}
+		if uint32(event.Ledger) > scanEnd {
+			// Beyond what this call scans — a later call picks it up.
+			break
 		}
 		selected = append(selected, event)
 		if uint(len(selected)) >= limit {
@@ -96,11 +128,14 @@ func (f *fakeRPC) GetEvents(_ context.Context, request protocol.GetEventsRequest
 
 	// The real server returns the point the scan reached. When the window end
 	// is reached that is past the last event, which is what lets an idle
-	// vault's cursor keep moving.
+	// vault's cursor keep moving. When scanEnd stops short of latestLedger
+	// (the scan-cap case), the cursor reflects that real stopping point, not
+	// the window's true end — a short or even empty page here does not mean
+	// the window has been fully scanned.
 	if len(selected) > 0 && uint(len(selected)) >= limit {
 		resp.Cursor = selected[len(selected)-1].ID
 	} else {
-		resp.Cursor = protocol.Cursor{Ledger: f.latestLedger, Tx: 0, Op: 0, Event: 0}.String()
+		resp.Cursor = protocol.Cursor{Ledger: scanEnd, Tx: 0, Op: 0, Event: 0}.String()
 	}
 
 	return resp, nil

@@ -636,3 +636,56 @@ func Test_Indexer_Run_aSummaryUpdateWithARowIsNotCounted(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, result.SummaryUpdatesMissed)
 }
+
+// Test_Indexer_Run_aSparseWindowWiderThanOneScanDoesNotSnapshotPrematurely
+// reproduces the live bug behind the snapshot row that was wrongly created
+// for CDJGWM7I3L4MJJ673AW2O5GX35Y7Z2DKPMGE4HWZFIMXMTI7KECWF2TN on the vault's
+// first ever indexer run.
+//
+// Real `getEvents` calls are capped at 10,000 ledgers scanned per request
+// (stellar-rpc's documented LedgerScanLimit), independent of the event-count
+// Limit. A freshly deployed vault's `initialized` event sits near "now", at
+// the top of the ~120,960-ledger retention window, far above the first
+// 10,000-ledger slice from the floor. That first call finds nothing, and
+// `runBatch`'s "short page means the window end was reached" heuristic
+// mistakes an empty *slice* for an empty *window*: `Run` stops after a single
+// batch, `reachedTip` is set, and `snapshotIfMissing` runs — even though the
+// scan has covered barely 8% of the window and the `initialized` event is
+// still ahead, undiscovered. design §10.4's rule ("an initialized event
+// inside the window always wins") is violated.
+func Test_Indexer_Run_aSparseWindowWiderThanOneScanDoesNotSnapshotPrematurely(t *testing.T) {
+	const (
+		oldest     = 1
+		latest     = 120_961      // the default retained window width, +1
+		initLedger = latest - 100 // near "now" — a vault deployed moments ago
+	)
+
+	events := []protocol.EventInfo{
+		eventAt(initLedger, 1, "initialized", adminAddress,
+			fmt.Sprintf(`{"map":[{"key":{"symbol":"deadline"},"val":{"u64":"%d"}},`+
+				`{"key":{"symbol":"token"},"val":{"address":"%s"}}]}`, testDeadline, tokenContractID)),
+	}
+
+	rpcClient := &fakeRPC{
+		oldestLedger:       oldest,
+		latestLedger:       latest,
+		events:             events,
+		contract:           defaultContract(),
+		scanLedgersPerCall: 10_000,
+	}
+	ctx, models, indexer, _ := newSnapshotIndexerTest(t, rpcClient)
+
+	result, err := indexer.Run(ctx)
+	require.NoError(t, err)
+
+	// The initialized event is inside the window and must win through the
+	// normal event path. A snapshot here is premature: only the first
+	// 10,000 of 120,960 ledgers have been scanned.
+	assert.NotEqual(t, SnapshotTaken, result.Snapshot,
+		"only ~10,000 of 120,960 ledgers were scanned; the window's end has not been reached")
+	assert.Empty(t, rpcClient.simulations, "no contract read should have happened yet")
+
+	_, err = models.Vault.GetState(ctx, models.DBConnectionPool, vaultContractID)
+	assert.ErrorIs(t, err, data.ErrRecordNotFound,
+		"no summary should exist yet — the initialized event has not been reached")
+}
