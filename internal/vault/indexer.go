@@ -36,6 +36,40 @@ const (
 	// minutes is far inside the ~120,960-ledger retention window, so it costs
 	// nothing and removes the race.
 	windowProbeMargin uint32 = 120
+
+	// getEventsLedgerScanCap is the real server's documented per-request
+	// ledger-scan limit: stellar-rpc's getEvents scans at most this many
+	// ledgers forward from the resume point before it must return, no matter
+	// how few matching events (even zero) it found in that span. This is
+	// independent of the event-count Limit in defaultBatchLimit.
+	//
+	// A short or empty page is therefore not proof the scan reached the real
+	// window end — only proof it reached the end of *this* bounded slice.
+	// runBatch must keep asking (within maxBatchesPerRun) until the scanned
+	// position is actually close to the tip; see tipProximityLedgers.
+	getEventsLedgerScanCap uint32 = 10_000
+
+	// tipProximityLedgers is how close the position runBatch has actually
+	// scanned to must be to the freshest tip any getEvents response in this
+	// run reported, before the run counts as having reached the window's
+	// real end (for both continuing to page and for the snapshot gate in
+	// Run).
+	//
+	// It exists only to tolerate ledgers that close *during* the run itself,
+	// after window.Latest was captured — not to paper over the scan-cap gap
+	// above, which runBatch's paging already closes. Measured round-trips to
+	// testnet RPC for one getEvents call were 0.6-1.9s here; even a run that
+	// takes the full maxBatchesPerRun (20) calls at the slow end of that
+	// finishes in well under a minute, during which at most ~12 ledgers close
+	// at Stellar's ~5s close time. 24 ledgers (~2 minutes) is roughly double
+	// that measured worst case.
+	//
+	// Residual edge case, accepted rather than chased: a vault whose
+	// `initialized` event falls within these last ~24 ledgers at the moment
+	// of the very first indexing run — created mere seconds before the
+	// indexer's first tick — can still be snapshotted before that event is
+	// read. See docs/VAULT_DESIGN.md §10.4.
+	tipProximityLedgers uint32 = 24
 )
 
 // RPCClient is the slice of internal/stellar.RPCClient the indexer uses.
@@ -179,6 +213,13 @@ func (idx *Indexer) Run(ctx context.Context) (*Result, error) {
 	// reachedTip is true only when RPC had nothing more to return. A run that
 	// stopped at maxBatchesPerRun has not scanned the whole window, so an
 	// `initialized` event may still be ahead and a snapshot would be premature.
+	//
+	// runBatch itself only reports "nothing more" once the scanned position is
+	// within tipProximityLedgers of the freshest tip it has seen (see its
+	// comment), so reachedTip alone already implies that proximity. The
+	// explicit check below, right before the one place that decision matters,
+	// is a second named guard rather than an inherited side effect: it is
+	// what (and all that) snapshotIfMissing relies on.
 	reachedTip := false
 	for batch := 0; batch < maxBatchesPerRun; batch++ {
 		more, err := idx.runBatch(ctx, state, &result)
@@ -200,7 +241,13 @@ func (idx *Indexer) Run(ctx context.Context) (*Result, error) {
 		result.LastLedger = state.LastLedger
 	}
 
-	if reachedTip {
+	// The named guard snapshotIfMissing actually relies on: no summary row,
+	// and the scanned position within tipProximityLedgers of the freshest
+	// tip observed this run — not merely "runBatch said stop". int64 avoids
+	// any unsigned wraparound if the two ever disagree about which is ahead.
+	closeToTip := int64(result.LatestLedger)-int64(result.LastLedger) <= int64(tipProximityLedgers)
+
+	if reachedTip && closeToTip {
 		if err := idx.snapshotIfMissing(ctx, window, &result); err != nil {
 			return nil, err
 		}
@@ -498,6 +545,11 @@ func (idx *Indexer) runBatch(ctx context.Context, state *data.VaultIndexerState,
 	if scannedThrough == "" {
 		// Nothing to record and nowhere new to resume from; wait for the next
 		// tick rather than re-reading the same range immediately.
+		//
+		// result.LastLedger is left untouched here (the stale resume point),
+		// so Run's proximity gate still sees the true, unimproved distance to
+		// result.LatestLedger and will not treat this as having reached the
+		// tip.
 		return false, nil
 	}
 
@@ -530,9 +582,20 @@ func (idx *Indexer) runBatch(ctx context.Context, state *data.VaultIndexerState,
 
 	result.LastLedger = int32(scannedCursor.Ledger)
 
-	// A short page means the window end was reached, so there is no point
-	// asking again this tick.
-	return uint(len(resp.Events)) >= idx.batchLimit, nil
+	// A full page always means there may be more right behind it.
+	if uint(len(resp.Events)) >= idx.batchLimit {
+		return true, nil
+	}
+
+	// A short or empty page does *not* by itself mean the window end was
+	// reached: RPC caps each call to getEventsLedgerScanCap ledgers scanned,
+	// independent of the event count, so a sparse window needs several such
+	// calls before the scan is actually caught up. Keep paging — within the
+	// run's maxBatchesPerRun budget — until the scanned position is within
+	// tipProximityLedgers of the freshest tip any response this run has
+	// reported. result.LatestLedger was just updated above from this same
+	// response, so the comparison uses the newest information available.
+	return int64(result.LatestLedger)-int64(scannedCursor.Ledger) > int64(tipProximityLedgers), nil
 }
 
 // decodeBatch decodes a page of events and sorts them into ledger order.

@@ -1344,13 +1344,53 @@ per attempt). If it still moves, the attempt fails like any other failure
 At the end of `Indexer.Run`, the snapshot is taken **only if all three hold**:
 
 1. there is no `vault_state` row, and
-2. the run stopped because RPC had nothing more to return, not because it hit
-   `maxBatchesPerRun`. Then the whole window up to the tip has been scanned,
-   and no `initialized` event in it created the row, and
+2. `reachedTip` is true (the run stopped because `runBatch` reported nothing
+   more to return, not because it hit `maxBatchesPerRun`), **and** the scanned
+   position is within `tipProximityLedgers` (24) of the freshest tip any
+   `getEvents` response this run has reported — checked explicitly in `Run`,
+   not merely inferred from `reachedTip`, and
 3. the backoff (§10.6) allows another attempt.
 
-An `initialized` event inside the window therefore always wins, through the
-normal event path.
+**Why 2 needs its own explicit check, not just `reachedTip`.** A short or
+empty `getEvents` page does not by itself prove the scan reached the window's
+real end. Real RPC caps each call to `getEventsLedgerScanCap` (10,000) ledgers
+scanned, independent of the event-count limit — so on a sparse window (a
+freshly deployed vault's few events sit near "now", far from the resume point
+at the retention floor) the first several calls can each return nothing, long
+before the scan is anywhere near caught up. `runBatch` accounts for this: it
+keeps asking — within the run's `maxBatchesPerRun` budget — until the scanned
+position is within `tipProximityLedgers` of the tip, treating a short/empty
+page as "ask again" rather than "done," until that proximity holds. Only then
+does it report nothing more, which is what `reachedTip` means today. The
+explicit check in `Run` is a second, independently named guard on top of that
+— the one `snapshotIfMissing` actually relies on — rather than code trusting
+an inherited side effect of `runBatch`'s internal logic. It is what still
+protects against an edge the paging fix cannot reach: a `getEvents` call that
+returns an **empty cursor** reports no position at all to measure proximity
+from, and `runBatch` cannot tell whether that means "caught up" or "found
+nothing, who knows how far this got" — so it leaves the resume point
+untouched and returns "nothing more" unconditionally. The explicit check
+catches that case too, since it compares the real, unmoved resume point
+against the tip, not whatever `runBatch` concluded.
+
+`tipProximityLedgers` (24, ~2 minutes at Stellar's ~5s ledger close time) is
+not slack for the scan-cap gap above — the paging fix already closes that
+exactly. It exists only to tolerate ledgers that close *during the run
+itself*, between when `window.Latest` was first probed and when the last
+batch's response is read. Measured round-trips to testnet RPC for one
+`getEvents` call were 0.6–1.9s here; even a run that spends the full
+`maxBatchesPerRun` (20) calls at the slow end of that finishes in well under a
+minute, during which at most ~12 ledgers close. 24 is roughly double that
+measured worst case. **Residual edge case, accepted rather than chased:** a
+vault whose `initialized` event falls within these last ~24 ledgers at the
+moment of the very first indexing run — created mere seconds before the
+indexer's first tick — can still be snapshotted before that event is read.
+
+An `initialized` event inside the window, once the scan actually reaches it,
+therefore always wins, through the normal event path — including, in the
+common case, within a single `Run` call: the default ~120,960-ledger
+retention window needs only ~13 of the 20 batches a run allows, each scanning
+`getEventsLedgerScanCap` ledgers, to cover it end to end.
 
 Correctness rules. Snapshot ledger = `L`.
 
@@ -1455,6 +1495,7 @@ to `VaultOverview`, and `summary` to the status response.
 |---|---|
 | Snapshot reader (fake RPC) | success; RPC unreachable; one of six calls fails (no row); contract `NotInitialized` (no row, no zeros); `latestLedger` differs between calls, then retried until consistent; differs on every try (no row); undecodable value |
 | Race with events (real test DB) | an `initialized` event in the window means no snapshot; snapshot at `L`, then events at `L-1`, `L` and `L+1` replayed (only `L+1` touches `vault_state`, and allocation rows are written for all three); a snapshot after an event-created row is a no-op; a late `initialized` does not reset a snapshot; a run capped at `maxBatchesPerRun` does not snapshot |
+| Sparse, wide windows (fake RPC with a scan cap) | a sparse ~120,960-ledger window with the event near the tip resolves within one run, through the event path, not a snapshot; a window wider than `maxBatchesPerRun` batches of `getEventsLedgerScanCap` still does not snapshot early; the exact `tipProximityLedgers` boundary snapshots, one ledger past it does not; an empty-cursor response far from the tip does not snapshot |
 | Backoff | delay sequence and cap; no attempt before `next_attempt_at`; success clears it; the stored error is a category, never raw text |
 | Degraded marking | a snapshot marks degraded with `gap_from` `NULL` and `gap_to` = window floor − 1; the relaxed constraint still rejects a degraded row with no `gap_to` |
 | Handlers | `error_code` on each 404; the overview's `source` and `bootstrap_ledger`; `/status` `summary` in each state |

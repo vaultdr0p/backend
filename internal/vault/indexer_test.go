@@ -62,6 +62,17 @@ type fakeRPC struct {
 	// page means the window end was reached" heuristic in runBatch does not
 	// account for.
 	scanLedgersPerCall uint32
+
+	// emptyCursorOnNoMatches, when true, returns an empty Cursor whenever a
+	// call finds zero matching events — modelling the documented "cursor
+	// represents the last populated event ID" wording literally: with no
+	// event to anchor to, there is no cursor. Unconfirmed against real RPC
+	// behaviour (it may still return a bounded, ledger-based cursor even on
+	// zero matches, as the unmodified default below assumes), but the
+	// indexer must not assume the scan reached the tip either way — this
+	// exercises that it doesn't. False by default, so every other test's
+	// cursor stays ledger-based and unaffected.
+	emptyCursorOnNoMatches bool
 }
 
 func (f *fakeRPC) GetLatestLedgerSequence(context.Context) (uint32, error) {
@@ -132,9 +143,12 @@ func (f *fakeRPC) GetEvents(_ context.Context, request protocol.GetEventsRequest
 	// (the scan-cap case), the cursor reflects that real stopping point, not
 	// the window's true end — a short or even empty page here does not mean
 	// the window has been fully scanned.
-	if len(selected) > 0 && uint(len(selected)) >= limit {
+	switch {
+	case len(selected) > 0 && uint(len(selected)) >= limit:
 		resp.Cursor = selected[len(selected)-1].ID
-	} else {
+	case len(selected) == 0 && f.emptyCursorOnNoMatches:
+		resp.Cursor = ""
+	default:
 		resp.Cursor = protocol.Cursor{Ledger: scanEnd, Tx: 0, Op: 0, Event: 0}.String()
 	}
 
