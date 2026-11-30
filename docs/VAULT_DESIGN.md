@@ -209,9 +209,21 @@ Rather than silently serving a partial list, the indexer:
 1. marks the vault `degraded` in `vault_indexer_state` (`status`, `gap_from_ledger`, `gap_to_ledger`),
 2. keeps serving known allocations, each still refreshable from the contract,
 3. surfaces the condition on `GET /vault/{contract_id}/indexer` and as a
-   banner-able field on the overview, and
-4. re-seeds `vault_state` totals from the contract by simulation, which *are*
-   recoverable, and resumes from `OldestLedger`.
+   banner-able field on the overview,
+4. re-reads `vault_state`'s totals from the contract by simulation, which
+   *are* recoverable (`Indexer.refreshStateAfterGap`, §10.4), and
+5. resumes from `OldestLedger`.
+
+Step 4 exists because step 1 alone is not enough: `claimed`, `cancelled` and
+`withdrawn` events apply only a *delta* to `vault_state`'s totals
+(`ApplyClaim`, `ApplyCancellation`, `ApplyWithdrawal`), on top of whatever
+base is already stored. Once a gap drops a `registered` event from that base,
+every later delta compounds the error rather than correcting it, and nothing
+in the event path alone ever re-reads the contract to fix it — before
+`refreshStateAfterGap` existed, that was true forever, for every vault that
+ever saw a gap. The allocation list itself (step 2) is not affected by this:
+each recipient's row is still written and settled purely from events, exactly
+as before a gap.
 
 Recovery from a gap requires operator input (a recipient list to re-attest, or
 re-registration). This is documented rather than hidden because no amount of
@@ -1391,6 +1403,49 @@ therefore always wins, through the normal event path — including, in the
 common case, within a single `Run` call: the default ~120,960-ledger
 retention window needs only ~13 of the 20 batches a run allows, each scanning
 `getEventsLedgerScanCap` ledgers, to cover it end to end.
+
+**A second, independent trigger: `refreshStateAfterGap`.** Everything above
+is `snapshotIfMissing`, which only ever runs when `vault_state` has no row at
+all — the vault's whole history, up to the retention floor, was never
+indexed. A gap *after* `vault_state` already exists (§2.6) is a different
+shape of the same underlying problem — the contract is still the only source
+of truth once events can no longer be — so it is handled by a second
+function with its own trigger, not by reusing `snapshotIfMissing`'s:
+
+- **Trigger:** on every `Run`, immediately after `resumePoint` (so a stale
+  summary is never used to seed a batch that will itself apply more deltas on
+  top of it), whenever `vault_indexer_state.status = 'degraded'` and
+  `vault_state.bootstrap_ledger` is `NULL` or less than `gap_to_ledger`. It is
+  checked on *every* tick a gap is outstanding, not only the one that
+  detected it — a failed attempt is retried on a later run, under the same
+  backoff as above, rather than tried once and forgotten. The condition is
+  self-clearing: a successful refresh always reads at or after the current
+  moment, which is always at or past `gap_to_ledger`, so it goes false again
+  until a *later* gap moves `gap_to_ledger` forward.
+- **What it writes:** the same six contract reads as `ReadContractSnapshot`,
+  written with an unconditional `UPDATE` (`RefreshStateFromSnapshot`) rather
+  than `InsertSnapshotState`'s `INSERT ... ON CONFLICT DO NOTHING` — the row
+  is known to already exist, and this is correcting it, not creating it.
+  `bootstrap_ledger` is set to the read ledger every time, so later replayed
+  events at or before it stay correctly guarded out by the same
+  `bootstrap_ledger` check `ApplyClaim` and friends already use.
+  `gap_from_ledger`/`gap_to_ledger`/`status` are left untouched: the missing
+  history is still missing, and this only makes the totals honest again, not
+  the claim that nothing was lost.
+- **Allocations are untouched**, exactly as in a `snapshotIfMissing` bootstrap
+  (§10.5): `RegisterAllocation` and `SettleAllocation` keep applying from
+  events alone, at any ledger. The contract cannot enumerate recipients
+  either way (§10.2), so there is nothing a refresh could add there; what it
+  fixes is only `vault_state`'s aggregate totals.
+- **Failure is identical to `snapshotIfMissing`'s**: logged, categorised, and
+  recorded with the same backoff columns on `vault_indexer_state`
+  (`snapshot_attempts`, `snapshot_next_attempt_at`, `snapshot_last_error`,
+  §10.6) — the two features share one backoff, since both are "the last
+  attempt to read this vault's contract state failed." Never a partial write:
+  the `UPDATE` and the backoff clear both run inside one transaction.
+- **Result reporting:** a new `SnapshotRefreshed` outcome on `vault.Result`,
+  alongside the existing `SnapshotTaken`/`SnapshotDeferred`/`SnapshotFailed`/
+  `SnapshotDiscarded`/`SnapshotNotNeeded`.
 
 Correctness rules. Snapshot ledger = `L`.
 
