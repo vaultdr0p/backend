@@ -1398,6 +1398,43 @@ vault whose `initialized` event falls within these last ~24 ledgers at the
 moment of the very first indexing run — created mere seconds before the
 indexer's first tick — can still be snapshotted before that event is read.
 
+**The same drift, at the floor instead of the tip, is not accepted — it is
+fixed.** `resumePoint` (§2.6) detects a gap by comparing the stored resume
+point against a *freshly re-probed* `window.Oldest` on every `Run` call. For
+a vault just bootstrapped at the then-current floor, if the floor itself
+drifts forward — the same ~5s-per-ledger movement `tipProximityLedgers`
+already accounts for, just observed from the other end of the window —
+before the first batch ever gets to commit (one scheduler tick is enough:
+~2 ledgers over 10s), a naive comparison sees `resumeFrom < window.Oldest`
+and records a gap. This was a live false positive: a vault deployed moments
+earlier gained a one-or-two-ledger "gap" sitting at its own bootstrap floor,
+120,960+ ledgers behind the vault's actual first event — a span in which the
+vault could not possibly have had any events, since it did not exist yet.
+Recording a gap there claims recipients may be missing from a span that was
+never anything but "where bootstrap happened to start."
+
+The fix: `resumePoint` only treats `resumeFrom < window.Oldest` as a real gap
+when the position has actually made progress, or has been stuck longer than
+normal processing jitter explains. Both are read from state that already
+exists for other reasons — no new column:
+
+- `vault_indexer_state.last_indexed_at` (set only by `AdvanceCursor`) being
+  `NULL` means no batch has ever committed since this position was chosen;
+  the stored `last_ledger`/`start_ledger` are still exactly what `bootstrap`
+  wrote, not a promise that anything before them was examined.
+- the drift itself (`window.Oldest - resumeFrom`) is within
+  `tipProximityLedgers` — the same bound already justified for tolerating
+  this window's movement during normal RPC round-trips, just applied at the
+  floor.
+
+When both hold, `resumePoint` re-bases `start_ledger`/`last_ledger` to the
+new floor (`VaultModel.RebaseIndexerStart`) — exactly what `bootstrap` would
+have chosen if it ran right now — and does **not** mark the vault degraded.
+A position that has already committed at least one batch (`last_indexed_at`
+set), or has drifted further than that tolerance explains, still goes
+through the gap path below unchanged: at that point the drift can no longer
+be attributed to ordinary processing time, and really is unrecoverable.
+
 An `initialized` event inside the window, once the scan actually reaches it,
 therefore always wins, through the normal event path — including, in the
 common case, within a single `Run` call: the default ~120,960-ledger
@@ -1432,11 +1469,22 @@ function with its own trigger, not by reusing `snapshotIfMissing`'s:
   `gap_from_ledger`/`gap_to_ledger`/`status` are left untouched: the missing
   history is still missing, and this only makes the totals honest again, not
   the claim that nothing was lost.
-- **Allocations are untouched**, exactly as in a `snapshotIfMissing` bootstrap
-  (§10.5): `RegisterAllocation` and `SettleAllocation` keep applying from
-  events alone, at any ledger. The contract cannot enumerate recipients
-  either way (§10.2), so there is nothing a refresh could add there; what it
-  fixes is only `vault_state`'s aggregate totals.
+- **Allocations are untouched, and can stay incomplete — deliberately.**
+  `RegisterAllocation` and `SettleAllocation` keep applying from events
+  alone, at any ledger, exactly as in a `snapshotIfMissing` bootstrap
+  (§10.5). The contract cannot enumerate recipients either way (§10.2), so a
+  refresh has no way to add, remove, or correct a `vault_allocations` row —
+  it fixes only `vault_state`'s aggregate totals. **Concretely:** anyone
+  registered in the lost span never gets a row at all, so the sum of listed
+  `PENDING` allocations can legitimately be *less* than the refreshed
+  `total_allocated` — that gap is the untraceable part of the loss, not a
+  bug in the refresh. Nothing is ever invented to paper over it: a missing
+  recipient stays missing rather than being synthesized from the totals.
+  This is already surfaced without a second request — `GET
+  /vault/{contract_id}/allocations` embeds the same `indexer` object every
+  other list response does (§4), so `degraded: true` and
+  `degraded_reason`'s "recipients registered in that range may be missing"
+  sit right alongside the (possibly incomplete) list itself.
 - **Failure is identical to `snapshotIfMissing`'s**: logged, categorised, and
   recorded with the same backoff columns on `vault_indexer_state`
   (`snapshot_attempts`, `snapshot_next_attempt_at`, `snapshot_last_error`,

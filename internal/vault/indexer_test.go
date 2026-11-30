@@ -633,6 +633,46 @@ func Test_Indexer_Run_marksDegradedWhenTheResumePointAgedOut(t *testing.T) {
 	assert.Contains(t, *state.DegradedReason, "On-chain funds are unaffected")
 }
 
+// Test_Indexer_Run_aFreshBootstrapRebasesWhenTheFloorDriftsBeforeTheFirstBatch
+// reproduces a live false positive: a freshly deployed vault's bootstrap
+// chose a starting ledger at the then-current retention floor, but the
+// floor itself drifted forward by a couple of ledgers — one scheduler tick's
+// worth of real time — before any batch ever got a chance to commit. The
+// vault cannot have had events before it existed, so the span that just
+// expired behind it was never anything to lose; this must re-base to the
+// new floor, not record a gap.
+func Test_Indexer_Run_aFreshBootstrapRebasesWhenTheFloorDriftsBeforeTheFirstBatch(t *testing.T) {
+	rpcClient := &fakeRPC{oldestLedger: 900, latestLedger: 1100, events: lifecycleEvents()}
+	ctx, models, indexer := newIndexerTest(t, rpcClient)
+
+	// Exactly what bootstrap() leaves behind after choosing a starting point
+	// but before any batch has committed: healthy, at the floor,
+	// last_indexed_at untouched (nil — only AdvanceCursor sets it).
+	start := int32(900)
+	_, err := models.Vault.BootstrapIndexerState(ctx, models.DBConnectionPool, data.VaultIndexerState{
+		ContractID:  vaultContractID,
+		LastLedger:  start - 1,
+		StartLedger: &start,
+		Status:      data.VaultIndexerStatusHealthy,
+	})
+	require.NoError(t, err)
+
+	// The floor drifts forward by two ledgers before the first batch runs —
+	// the exact live incident, and comfortably inside tipProximityLedgers.
+	rpcClient.oldestLedger = 902
+
+	result, err := indexer.Run(ctx)
+	require.NoError(t, err)
+	assert.False(t, result.Degraded, "nothing was lost: the vault cannot have had events before ledger 900")
+
+	state, err := models.Vault.GetIndexerState(ctx, models.DBConnectionPool, vaultContractID)
+	require.NoError(t, err)
+	assert.Equal(t, data.VaultIndexerStatusHealthy, state.Status)
+	assert.Nil(t, state.GapFromLedger)
+	assert.Nil(t, state.GapToLedger)
+	assert.Nil(t, state.DegradedReason)
+}
+
 func Test_Indexer_Run_aGapDoesNotRetryLoop(t *testing.T) {
 	// The failure this guards against: RPC rejects a start ledger below the
 	// retention floor, so an implementation that fetched first and asked

@@ -286,6 +286,29 @@ func (m VaultModel) MarkDegraded(ctx context.Context, sqlExec db.SQLExecuter, co
 	return requireOneRow(result, "marking vault "+contractID+" degraded")
 }
 
+// RebaseIndexerStart moves an as-yet-untouched bootstrap position forward to
+// a new retention floor, without recording a gap.
+//
+// Guarded to rows where last_indexed_at IS NULL: that column is set only by
+// AdvanceCursor, so NULL means no batch has ever committed since this
+// position was chosen. In that state the stored last_ledger/start_ledger
+// were never more than "where bootstrap happened to start," not a promise
+// that anything before them had been examined — so a floor that has since
+// moved past them has not lost anything the vault could have had (it did not
+// exist yet). See Indexer.resumePoint.
+func (m VaultModel) RebaseIndexerStart(ctx context.Context, sqlExec db.SQLExecuter, contractID string, startFrom uint32) error {
+	const query = `
+		UPDATE vault_indexer_state
+		SET last_ledger = $2, start_ledger = $3, updated_at = NOW()
+		WHERE contract_id = $1 AND last_indexed_at IS NULL`
+
+	result, err := sqlExec.ExecContext(ctx, query, contractID, int32(startFrom)-1, int32(startFrom))
+	if err != nil {
+		return fmt.Errorf("re-basing vault %s indexer start: %w", contractID, err)
+	}
+	return requireOneRow(result, "re-basing vault "+contractID+" indexer start")
+}
+
 // InsertEvent appends an event, reporting whether it was new.
 //
 // This is the idempotency gate. Polling is at-least-once — a timeout after RPC
