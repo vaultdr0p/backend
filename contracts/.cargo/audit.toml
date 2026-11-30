@@ -5,4 +5,21 @@ ignore = [
     # not compiled into the contract WASM, and the network host verifies signatures. Remove once soroban-sdk uses
     # elliptic-curve 0.14; re-check if p256 or soroban-env-host becomes a normal contract dependency.
     "RUSTSEC-2026-0387",
+
+    # RUSTSEC-2026-0620 — curve25519-dalek 4.1.3, AVX-512 scalar multiplication
+    # arithmetic bug. No patched version exists anywhere in the 1.1.0-5.0.0
+    # range (checked 2026-11-30).
+    #
+    # Reachable only from the test/simulation host: curve25519-dalek arrives via
+    # ed25519-dalek -> soroban-env-host, pulled in by soroban-sdk. This build
+    # uses rustc 1.92.0 (stable); the vulnerable backend requires a nightly
+    # compiler plus an explicit AVX-512 cfg/target-feature that nothing in this
+    # repo sets, so the vulnerable code path is never compiled here.
+    # `cargo tree --target wasm32v1-none -p smart-wallet` contains no
+    # curve25519-dalek, confirming it is also absent from the deployed contract
+    # WASM.
+    #
+    # Revisit 2027-02-28 or sooner if a patched version is released, or
+    # immediately if soroban-env-host starts enabling an AVX-512 backend.
+    "RUSTSEC-2026-0620",
 ]
