@@ -1,0 +1,52 @@
+# Overlay for `scripts/vault-demo.sh`, layered on top of docker-compose-dev.yml.
+# Tracked (unlike docker-compose-vault-local.yml, which is a personal,
+# untracked convenience file) because the demo script needs it on every
+# clone. It does two things, both scoped so this can never collide with a
+# developer's own "sdp" stack running alongside it:
+#
+# 1. Turns the vault feature on, pointed at a contract (default: the current
+#    public testnet vault — see vaultdr0p/contract's README) rather than
+#    requiring one to be deployed.
+# 2. Republishes every host port this stack needs under demo-specific
+#    defaults, the same way docker-compose-local-ports.yml does for a
+#    developer's own machine — but for all of sdp-api's ports, not just
+#    `db`'s. PORT/METRICS_PORT/ADMIN_PORT are already parameterised by
+#    docker-compose-sdp.yml (the demo script sets them in its own .env file),
+#    but docker-compose-dev.yml *adds* one more, hardcoded host port for the
+#    Delve debugger (127.0.0.1:2345) on top of those — the same port a
+#    developer's own dev stack publishes, so without overriding it here too,
+#    `up` would fail outright with "port is already allocated" against a
+#    stack already running on this machine. `db` is the only *other* service
+#    here with a hardcoded host port. sdp-frontend and demo-wallet are never
+#    started by the demo script (it runs the frontend checkout's own dev
+#    server instead, to show the code actually under review rather than a
+#    published image), so their ports are left alone.
+#
+# The `!override` tag matters: compose merges `ports` lists by appending, so
+# without it the original hardcoded mappings from docker-compose-sdp.yml /
+# docker-compose-dev.yml would be published *as well*, and the collision
+# this exists to avoid would remain.
+services:
+  db:
+    ports: !override
+      - "127.0.0.1:${VAULTDEMO_DB_PORT:-15433}:5432"
+  sdp-api:
+    # docker-compose-dev.yml tags its build "stellar/sdp-v2:development" —
+    # the same tag a developer's own dev stack would build. Retagging here
+    # keeps `--build` from reassigning that shared tag out from under them
+    # (their already-running container is unaffected either way, since a
+    # running container doesn't move to a new image, but there is no reason
+    # to touch their tag at all).
+    image: stellar/sdp-v2:vaultdemo
+    ports: !override
+      - "${SDP_BIND_ADDR:-127.0.0.1}:${PORT:-8000}:${PORT:-8000}"
+      - "127.0.0.1:${METRICS_PORT:-8002}:${METRICS_PORT:-8002}"
+      - "127.0.0.1:${ADMIN_PORT:-8003}:${ADMIN_PORT:-8003}"
+      - "127.0.0.1:${VAULTDEMO_DEBUG_PORT:-12345}:2345"
+    environment:
+      ENABLE_VAULT: "true"
+      VAULT_CONTRACT_ID: "${VAULT_CONTRACT_ID:-CDJGWM7I3L4MJJ673AW2O5GX35Y7Z2DKPMGE4HWZFIMXMTI7KECWF2TN}"
+      VAULT_INDEXER_INTERVAL_SECONDS: "${VAULT_INDEXER_INTERVAL_SECONDS:-10}"
+      VAULT_STATUS_LAGGING_LEDGERS: "${VAULT_STATUS_LAGGING_LEDGERS:-60}"
+      VAULT_STATUS_STALL_SECONDS: "${VAULT_STATUS_STALL_SECONDS:-30}"
+      VAULT_STATUS_RPC_CACHE_SECONDS: "${VAULT_STATUS_RPC_CACHE_SECONDS:-5}"

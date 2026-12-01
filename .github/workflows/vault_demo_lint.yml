@@ -1,0 +1,54 @@
+name: Vault demo script
+# Lightweight checks for scripts/vault-demo.sh and its compose overlay.
+# Deliberately does NOT start the stack (that needs real testnet access and
+# takes a few minutes) — just that the script is well-formed shell and the
+# compose files it drives still parse once layered together.
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+    paths:
+      - "scripts/vault-demo.sh"
+      - "scripts/lib/**"
+      - "dev/docker-compose-vault-demo.yml"
+      - "dev/docker-compose-dev.yml"
+      - "dev/docker-compose-sdp.yml"
+      - "dev/docker-compose-tss.yml"
+      - ".github/workflows/vault_demo_lint.yml"
+  pull_request:
+    paths:
+      - "scripts/vault-demo.sh"
+      - "scripts/lib/**"
+      - "dev/docker-compose-vault-demo.yml"
+      - "dev/docker-compose-dev.yml"
+      - "dev/docker-compose-sdp.yml"
+      - "dev/docker-compose-tss.yml"
+      - ".github/workflows/vault_demo_lint.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Shellcheck scripts/vault-demo.sh
+        uses: ludeeus/action-shellcheck@2.0.0
+        with:
+          scandir: "./scripts"
+
+      - name: Validate the vault-demo compose overlay
+        working-directory: dev
+        run: |
+          docker compose \
+            -f docker-compose-dev.yml \
+            -f docker-compose-vault-demo.yml \
+            config --quiet
+
+      - name: Self-check the throwaway keypair generator
+        run: node scripts/lib/stellar-keypair.mjs >/dev/null

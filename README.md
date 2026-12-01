@@ -485,6 +485,10 @@ migrations are not feature-flagged in SDP and four unused tables are harmless.
 Design and rationale: [`docs/VAULT_DESIGN.md`](docs/VAULT_DESIGN.md), which
 includes the full OpenAPI 3.1 spec.
 
+**Try it:** `./scripts/vault-demo.sh up` brings up a one-command local demo
+of this feature against the public testnet — no real keys, no manual setup.
+See [`docs/DEMO.md`](docs/DEMO.md).
+
 ### What the backend does, and does not, do
 
 The contract requires the **vault admin's Stellar signature** for `fund`,
