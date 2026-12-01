@@ -37,10 +37,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7.0.1
 
+      # shellcheck ships preinstalled on the ubuntu-latest runner image.
+      # Named explicitly (not scanned as a directory) so this job stays
+      # scoped to this feature and never starts failing over an unrelated,
+      # pre-existing script elsewhere in scripts/.
       - name: Shellcheck scripts/vault-demo.sh
-        uses: ludeeus/action-shellcheck@2.0.0
-        with:
-          scandir: "./scripts"
+        run: shellcheck scripts/vault-demo.sh
 
       - name: Validate the vault-demo compose overlay
         working-directory: dev
