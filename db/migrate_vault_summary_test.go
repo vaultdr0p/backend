@@ -25,12 +25,21 @@ func TestMigrate_vaultSummaryBootstrap_downWithData(t *testing.T) {
 	defer pool.Close()
 	ctx := context.Background()
 
+	// Counts migrations only up to and including the bootstrap migration
+	// itself, not every file in the directory: this test exercises that one
+	// migration's up/down behaviour and must stay unaffected by whatever
+	// else has since been added after it.
+	const targetMigration = "2026-11-11.0-vault-summary-bootstrap.sql"
 	var count int
 	require.NoError(t, fs.WalkDir(migrations.SDPMigrationRouter.FS, ".", func(_ string, d fs.DirEntry, err error) error {
-		if err == nil && !d.IsDir() {
-			count++
+		if err != nil || d.IsDir() {
+			return err
 		}
-		return err
+		count++
+		if d.Name() == targetMigration {
+			return fs.SkipAll
+		}
+		return nil
 	}))
 	_, err = Migrate(dbt.DSN, migrate.Up, count, migrations.SDPMigrationRouter)
 	require.NoError(t, err)
@@ -38,7 +47,7 @@ func TestMigrate_vaultSummaryBootstrap_downWithData(t *testing.T) {
 	var latest string
 	require.NoError(t, pool.GetContext(ctx, &latest,
 		`SELECT id FROM `+migrations.SDPMigrationRouter.TableName+` ORDER BY id DESC LIMIT 1`))
-	require.Equal(t, "2026-11-11.0-vault-summary-bootstrap.sql", latest,
+	require.Equal(t, targetMigration, latest,
 		"this test reverts exactly one migration, which must be the summary bootstrap")
 
 	_, err = pool.ExecContext(ctx, `

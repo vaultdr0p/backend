@@ -117,6 +117,13 @@ type VaultState struct {
 	// snapshot, and is the ledger its reads were taken at.
 	Source          VaultStateSource `db:"source" json:"source"`
 	BootstrapLedger *int32           `db:"bootstrap_ledger" json:"bootstrap_ledger"`
+	// TokenSymbol and TokenDecimals are read from the token contract's own
+	// SEP-41 symbol()/decimals(), independently of everything else here, and
+	// stay NULL until that read succeeds (vault.FetchTokenMetadata).
+	// TokenSymbol is already-sanitised display text, never the token's raw
+	// return value.
+	TokenSymbol   *string `db:"token_symbol" json:"-"`
+	TokenDecimals *int32  `db:"token_decimals" json:"-"`
 }
 
 // VaultStateSource is where a vault_state row came from.
@@ -423,7 +430,9 @@ const vaultStateFields = `
 	refreshed_at,
 	created_at,
 	source,
-	bootstrap_ledger
+	bootstrap_ledger,
+	token_symbol,
+	token_decimals
 `
 
 // UpsertState writes the cached contract snapshot.
@@ -683,6 +692,30 @@ func (m VaultModel) GetState(ctx context.Context, sqlExec db.SQLExecuter, contra
 	}
 
 	return &state, nil
+}
+
+// UpdateTokenMetadata fills in a vault's token symbol and/or decimals once a
+// read of the token contract succeeds (vault.FetchTokenMetadata). Either
+// argument may be nil when only one of the two lookups succeeded this run.
+//
+// COALESCE rather than a plain SET: a partial update (only one of the two
+// read) must not clobber a value an earlier, successful run already stored.
+// Once set, a column is never overwritten — these are facts about the token,
+// not a cache that can go stale — so this is also how "keep retrying while
+// missing" stays idempotent: calling it again with the same values, or with
+// nils because this attempt failed, changes nothing once both are known.
+func (m VaultModel) UpdateTokenMetadata(ctx context.Context, sqlExec db.SQLExecuter, contractID string, symbol *string, decimals *int32) error {
+	const query = `
+		UPDATE vault_state
+		SET token_symbol   = COALESCE(token_symbol, $2),
+		    token_decimals = COALESCE(token_decimals, $3)
+		WHERE contract_id = $1`
+
+	result, err := sqlExec.ExecContext(ctx, query, contractID, symbol, decimals)
+	if err != nil {
+		return fmt.Errorf("updating vault %s token metadata: %w", contractID, err)
+	}
+	return requireOneRow(result, "updating vault "+contractID+" token metadata")
 }
 
 // requireOneRow turns "the UPDATE matched nothing" into an explicit error.

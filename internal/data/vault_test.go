@@ -390,6 +390,41 @@ func Test_VaultModel_stateProjectionsDoNotGoBackwards(t *testing.T) {
 	assert.Equal(t, "70000000", state.Balance.String())
 }
 
+func Test_VaultModel_UpdateTokenMetadata(t *testing.T) {
+	ctx, dbConnectionPool, m := newVaultTestDB(t)
+	bootstrapVault(t, ctx, dbConnectionPool, m)
+
+	symbol := func(s string) *string { return &s }
+	decimals := func(d int32) *int32 { return &d }
+
+	state, err := m.GetState(ctx, dbConnectionPool, testVaultContractID)
+	require.NoError(t, err)
+	assert.Nil(t, state.TokenSymbol)
+	assert.Nil(t, state.TokenDecimals)
+
+	// A partial update (one lookup failed) must not block the other field.
+	require.NoError(t, m.UpdateTokenMetadata(ctx, dbConnectionPool, testVaultContractID, symbol("USDC"), nil))
+	state, err = m.GetState(ctx, dbConnectionPool, testVaultContractID)
+	require.NoError(t, err)
+	require.NotNil(t, state.TokenSymbol)
+	assert.Equal(t, "USDC", *state.TokenSymbol)
+	assert.Nil(t, state.TokenDecimals)
+
+	require.NoError(t, m.UpdateTokenMetadata(ctx, dbConnectionPool, testVaultContractID, nil, decimals(6)))
+	state, err = m.GetState(ctx, dbConnectionPool, testVaultContractID)
+	require.NoError(t, err)
+	require.NotNil(t, state.TokenDecimals)
+	assert.Equal(t, int32(6), *state.TokenDecimals)
+
+	// Once set, a later call must not overwrite it — these are facts about
+	// the token, read once, not a cache to refresh.
+	require.NoError(t, m.UpdateTokenMetadata(ctx, dbConnectionPool, testVaultContractID, symbol("WRONG"), decimals(99)))
+	state, err = m.GetState(ctx, dbConnectionPool, testVaultContractID)
+	require.NoError(t, err)
+	assert.Equal(t, "USDC", *state.TokenSymbol)
+	assert.Equal(t, int32(6), *state.TokenDecimals)
+}
+
 func Test_VaultState_IsExpired(t *testing.T) {
 	deadline := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	state := VaultState{Deadline: deadline}

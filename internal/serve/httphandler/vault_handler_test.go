@@ -145,12 +145,35 @@ func Test_VaultHandler_GetVault(t *testing.T) {
 
 	assert.Equal(t, testVaultContract, response.ContractID)
 	assert.Equal(t, testVaultAdminKey, response.Admin)
-	assert.Equal(t, testVaultToken, response.Token)
+	assert.Equal(t, testVaultToken, response.Token.Address)
+	assert.Nil(t, response.Token.Symbol, "no backfill has run against a handler test's fixtures")
+	assert.Nil(t, response.Token.Decimals)
 	assert.False(t, response.IsExpired)
 	// available = balance - total_allocated.
 	assert.Equal(t, "50000000", response.Available.String())
 	assert.Equal(t, data.VaultIndexerStatusHealthy, response.Indexer.Status)
 	assert.Equal(t, int32(1000), response.Indexer.LastLedger)
+}
+
+func Test_VaultHandler_GetVault_tokenSymbolAndDecimals(t *testing.T) {
+	ctx, models, router := newVaultHandlerTest(t)
+	seedVault(t, ctx, models, time.Now().Add(time.Hour))
+
+	symbol := "USDC"
+	decimals := int32(6)
+	require.NoError(t, models.Vault.UpdateTokenMetadata(ctx, models.DBConnectionPool, testVaultContract, &symbol, &decimals))
+
+	recorder := doRequest(t, router, http.MethodGet, "/vault/"+testVaultContract, "")
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+
+	var response VaultOverviewResponse
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+
+	assert.Equal(t, testVaultToken, response.Token.Address)
+	require.NotNil(t, response.Token.Symbol)
+	assert.Equal(t, "USDC", *response.Token.Symbol)
+	require.NotNil(t, response.Token.Decimals)
+	assert.Equal(t, int32(6), *response.Token.Decimals)
 }
 
 func Test_VaultHandler_GetVault_amountsAreJSONStrings(t *testing.T) {

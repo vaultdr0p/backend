@@ -84,19 +84,34 @@ type IndexerStatusResponse struct {
 	DegradedReason *string                 `json:"degraded_reason"`
 }
 
+// VaultTokenResponse is the vault's configured token: its address, plus
+// whatever symbol and decimals could be read from the token's own SEP-41
+// interface (docs/VAULT_DESIGN.md §11). Symbol and Decimals are null, never
+// invented, when that read has not yet succeeded.
+//
+// Symbol is untrusted display text: any token contract can return anything
+// from symbol(), so it is sanitised before storage (vault.NormalizeTokenSymbol),
+// but a client must still render it as plain text, never as markup, and show
+// Address alongside it wherever trusting the denomination matters.
+type VaultTokenResponse struct {
+	Address  string  `json:"address"`
+	Symbol   *string `json:"symbol"`
+	Decimals *int32  `json:"decimals"`
+}
+
 // VaultOverviewResponse is the vault's cached snapshot plus indexer health.
 type VaultOverviewResponse struct {
-	ContractID     string           `json:"contract_id"`
-	Admin          string           `json:"admin"`
-	Token          string           `json:"token"`
-	Deadline       time.Time        `json:"deadline"`
-	IsExpired      bool             `json:"is_expired"`
-	TotalAllocated data.VaultAmount `json:"total_allocated"`
-	TotalClaimed   data.VaultAmount `json:"total_claimed"`
-	Balance        data.VaultAmount `json:"balance"`
-	Available      data.VaultAmount `json:"available"`
-	SnapshotLedger int32            `json:"snapshot_ledger"`
-	RefreshedAt    time.Time        `json:"refreshed_at"`
+	ContractID     string             `json:"contract_id"`
+	Admin          string             `json:"admin"`
+	Token          VaultTokenResponse `json:"token"`
+	Deadline       time.Time          `json:"deadline"`
+	IsExpired      bool               `json:"is_expired"`
+	TotalAllocated data.VaultAmount   `json:"total_allocated"`
+	TotalClaimed   data.VaultAmount   `json:"total_claimed"`
+	Balance        data.VaultAmount   `json:"balance"`
+	Available      data.VaultAmount   `json:"available"`
+	SnapshotLedger int32              `json:"snapshot_ledger"`
+	RefreshedAt    time.Time          `json:"refreshed_at"`
 	// Source is "events" or "snapshot"; BootstrapLedger is the ledger a
 	// snapshot was read at, and null for an event-derived summary.
 	Source          data.VaultStateSource `json:"source"`
@@ -284,9 +299,13 @@ func (h VaultHandler) GetVault(w http.ResponseWriter, r *http.Request) {
 	}
 
 	httpjson.Render(w, VaultOverviewResponse{
-		ContractID:      state.ContractID,
-		Admin:           state.AdminAddress,
-		Token:           state.TokenAddress,
+		ContractID: state.ContractID,
+		Admin:      state.AdminAddress,
+		Token: VaultTokenResponse{
+			Address:  state.TokenAddress,
+			Symbol:   state.TokenSymbol,
+			Decimals: state.TokenDecimals,
+		},
 		Deadline:        state.Deadline,
 		IsExpired:       state.IsExpired(time.Now()),
 		TotalAllocated:  state.TotalAllocated,
