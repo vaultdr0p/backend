@@ -491,6 +491,29 @@ components:
         settled_at: { type: [string, 'null'], format: date-time }
         settled_ledger: { type: [integer, 'null'] }
 
+    VaultToken:
+      type: object
+      required: [address, symbol, decimals]
+      description: >
+        The vault's configured token (§11). symbol and decimals are read from
+        the token contract's own SEP-41 interface, independently of
+        everything else in this response, and are null — never invented —
+        until that read succeeds.
+      properties:
+        address: { $ref: '#/components/schemas/StellarAddress' }
+        symbol:
+          type: [string, 'null']
+          maxLength: 32
+          description: >
+            Already-sanitised display text (control characters stripped,
+            capped at 32 characters), never the token's raw return value.
+            Any token contract can return anything from symbol(); render this
+            as plain text only, and show address alongside it wherever
+            trusting the denomination matters.
+        decimals:
+          type: [integer, 'null']
+          minimum: 0
+
     VaultOverview:
       type: object
       required:
@@ -499,7 +522,7 @@ components:
       properties:
         contract_id: { $ref: '#/components/schemas/StellarAddress' }
         admin: { $ref: '#/components/schemas/StellarAddress' }
-        token: { $ref: '#/components/schemas/StellarAddress' }
+        token: { $ref: '#/components/schemas/VaultToken' }
         deadline: { type: string, format: date-time }
         is_expired:
           type: boolean
@@ -1617,3 +1640,172 @@ and recorded in its description.
 - **Frontend changes.** It will show the summary as soon as the overview
   returns `200`. Its empty-allocation text is a known follow-up for degraded
   vaults.
+
+---
+
+## 11. Token metadata (symbol and decimals)
+
+### 11.1 The problem
+
+The overview showed every amount as a bare number. The UI's only prior
+answer was a hardcoded `VAULT_TOKEN_SYMBOL` env default of `XLM`, and an
+assumed 7 decimals — correct for every vault deployed so far, by
+coincidence, not because either config value was ever read from anywhere
+real. Neither the contract nor the backend's existing API ever exposed a
+token symbol: `get_token()` and `VaultOverview.token` are, and remain, just
+the token's `Address` (§10.2 confirms the same for the contract's `Config`).
+The only place either value can honestly come from is the token contract
+itself, via its own SEP-41 interface.
+
+**Audit of every vault this deployment knows about** (contract repo
+`README.md`/`CHANGELOG.md`, this repo's `dev/docker-compose-vault-local.yml`
+and `docs/VAULT_DESIGN.md` §0, and `internal/data/fixtures.go`): both
+deployed testnet instances — `CDJGWM7I3L4MJJ673AW2O5GX35Y7Z2DKPMGE4HWZFIMXMTI7KECWF2TN`
+(v0.1.0, current) and `CB5HTYC4GZW67ET23SACDCWCCDQ3AKU4TYX7SAUQJSKS6LLQLYA4HG53`
+(v0.0.0, legacy) — are configured with the same token,
+`CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC`, confirmed against
+`stellar contract id asset --asset native --network testnet` to be the
+network's native-asset Stellar Asset Contract. No other vault or token
+address appears anywhere in either repo's history or fixtures. Invoked live
+on testnet (2026-12-01), that contract's `symbol()` returns the string
+`"native"` and `decimals()` returns `7` — confirming both the assumed decimal
+count and that SAC's one documented quirk: it does not return a ticker.
+
+### 11.2 What is read, and how
+
+`FetchTokenMetadata` (`internal/vault/tokenmetadata.go`) reads `symbol()` and
+`decimals()` through the same read-only simulation path the summary snapshot
+bootstrap already uses (§10.3's `readOnlyEnvelope`), but as two independent
+calls, not joined to the snapshot's six-call, single-ledger read: a token's
+symbol and decimals are not changing state to be consistent *with*, the way
+balance and the totals are, and a lookup failure here must never fail the
+summary that is shown alongside it.
+
+```
+symbol, decimals := FetchTokenMetadata(ctx, rpcClient, tokenAddress)
+```
+
+Each of the two return values is `nil` on any failure: an unreachable RPC, a
+simulation error, or a response that is not the expected scalar type. Neither
+ever blocks the other.
+
+`NormalizeTokenSymbol` turns the raw `symbol()` string into safe-to-store
+text:
+
+- **The native-asset special case.** `"native"` maps to `"XLM"` — the one
+  hardcoded mapping, documented in exactly this place, confirmed live as
+  described above.
+- **Untrusted input.** SEP-41 places no limit or format on what a token's
+  `symbol()` returns (docs/THREAT_MODEL.md: "the token contract is trusted to
+  behave as a correct SEP-41 token... not checked by the contract" — and the
+  backend checks it even less). Control characters are stripped and the
+  result is capped at 32 characters before it is ever written to
+  `vault_state` or serialised in a response. A client must still render it as
+  plain text, never as markup, and show the token's address alongside it
+  wherever trusting the denomination matters — sanitising makes the value
+  safe to store and print, not safe to trust.
+- An input that normalises to nothing (all control characters, or empty)
+  becomes `nil`, exactly like a failed lookup: there is nothing left worth
+  storing, and storing `""` would be a different, false claim ("this token
+  has an empty symbol").
+
+### 11.3 When it runs
+
+`Indexer.backfillTokenMetadataIfMissing` runs as the last step of every
+`Run()`, after the event batches, the summary snapshot and the post-gap
+refresh. It:
+
+1. Reads the vault's `vault_state` row. No row yet → nothing to do (the
+   common case before bootstrap).
+2. Both `token_symbol` and `token_decimals` already set → nothing to do.
+   Once known, neither is ever overwritten: these are facts about the token,
+   not a cache to refresh (`VaultModel.UpdateTokenMetadata`'s `COALESCE`).
+3. Otherwise, checks the summary snapshot's own backoff clock
+   (`vault_indexer_state.snapshot_next_attempt_at`) and skips if it has not
+   elapsed. The two features share one backoff rather than each inventing
+   its own: both are reads of the same RPC endpoint, and retrying this one
+   every tick while that endpoint is already known to be down adds load
+   without changing the outcome.
+4. Attempts `FetchTokenMetadata` and stores whatever came back. A partial
+   result (only one of the two succeeded) is stored as a partial update —
+   `UpdateTokenMetadata` takes two independently-nilable arguments — so a
+   lookup that fully fails on, say, `decimals()` alone does not block
+   `symbol()` from ever being recorded.
+
+This covers every path that can create a `vault_state` row — the `events`
+path (seeded from the `initialized` event, with no network call of its own),
+the summary snapshot, and the post-gap refresh — with one piece of logic
+rather than three, and self-heals a failed first attempt without a dedicated
+retry mechanism of its own.
+
+### 11.4 Schema
+
+File:
+`db/migrations/sdp-migrations/2026-12-01.0-vault-token-metadata.sql`
+
+```sql
+-- +migrate Up
+
+ALTER TABLE vault_state
+    ADD COLUMN token_symbol TEXT,
+    ADD COLUMN token_decimals SMALLINT,
+    ADD CONSTRAINT vault_state_token_symbol_length_check CHECK (
+        token_symbol IS NULL OR char_length(token_symbol) <= 32
+    ),
+    ADD CONSTRAINT vault_state_token_decimals_range_check CHECK (
+        token_decimals IS NULL OR token_decimals >= 0
+    );
+
+-- +migrate Down
+
+ALTER TABLE vault_state
+    DROP CONSTRAINT vault_state_token_decimals_range_check,
+    DROP CONSTRAINT vault_state_token_symbol_length_check,
+    DROP COLUMN token_decimals,
+    DROP COLUMN token_symbol;
+```
+
+Both columns are nullable and start `NULL` on every row, including rows this
+migration finds already populated: there is nothing to backfill them from
+retroactively, the same reasoning §3's original schema note makes for every
+other column here. Per-tenant, same as the rest of `vault_state` (§3): the
+migration goes in `sdp-migrations`, applied to each tenant's own schema, with
+no tenant-crossing query anywhere in this feature.
+
+### 11.5 API
+
+`VaultOverview.token` changes from a bare `StellarAddress` string to the
+`VaultToken` object `{address, symbol, decimals}` (§4's `VaultToken` schema).
+This is a **breaking change** to an already-shipped field's shape — not an
+additive one — accepted because the string form could never have carried a
+null-when-unknown symbol without overloading `token` itself into two
+different types. Every other consumer of the vault overview (this backend's
+own tests, and `vaultdr0p/frontend`'s `ApiVaultOverview.token: StellarAddress`)
+needs updating to match; the frontend side is explicitly **out of scope**
+for this change (§11.7).
+
+### 11.6 Tests
+
+| Area | Cases |
+|---|---|
+| `NormalizeTokenSymbol` | an ordinary symbol passes through; `"native"` maps to `"XLM"`; control characters are stripped; a long string is capped at 32; a hostile input (control characters *and* over-length) is both stripped and capped; an all-control-character or empty input normalises to empty |
+| `FetchTokenMetadata` (fake RPC) | both fields read successfully; the native mapping end to end; a hostile symbol end to end; one of the two calls fails (the other still succeeds); RPC wholly unreachable (both nil); a value of the wrong scalar type on either call (that field nil, not a crash) |
+| `VaultModel.UpdateTokenMetadata` (real test DB) | fills an unset field; a partial update (one argument nil) leaves the other field untouched; a later call, even with different values, never overwrites an already-set field |
+| Indexer wiring (fake RPC, real test DB) | the backfill fires in the same run that creates `vault_state`, regardless of whether that run's row came from the `events` path, a summary snapshot, or a post-gap refresh; it is skipped while the snapshot backoff has not elapsed; it does not fire again once both fields are set |
+| Handler | the overview's `token` is `{address, symbol, decimals}`; `symbol`/`decimals` are `null` before any backfill has run; both are populated once `UpdateTokenMetadata` has written them |
+
+### 11.7 Not in this change
+
+- **The frontend.** `vaultdr0p/frontend`'s `ApiVaultOverview.token` is still
+  typed as a bare address and its `VAULT_TOKEN_SYMBOL` env override is still
+  in place; updating it to read `token.symbol`/`token.decimals` and retire
+  the override is a separate, frontend-repo change.
+- **Re-reading a token's metadata if it changes.** Nothing in SEP-41 or this
+  design re-checks `symbol()`/`decimals()` once both are stored; a token
+  contract that changes either after that point (unusual, and arguably a
+  breach of its own interface's contract) is not detected.
+- **Validating the token against a known-asset registry.** `symbol` is
+  exactly what §11.2 sanitises it to be, nothing more: this change does not
+  cross-check it against Stellar Expert, a SAC-to-asset-code reverse lookup,
+  or any other source of truth. A reader who needs to trust the
+  denomination is still pointed at `address`, not `symbol`.

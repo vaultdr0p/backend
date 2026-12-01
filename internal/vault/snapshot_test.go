@@ -34,6 +34,11 @@ type fakeContract struct {
 	balance   *big.Int
 	ledger    uint32
 
+	// tokenSymbol and tokenDecimals back the token's own symbol()/decimals(),
+	// read independently of the vault's own fields above.
+	tokenSymbol   string
+	tokenDecimals uint32
+
 	// ledgers, when set, is consumed one per simulation and overrides ledger:
 	// it scripts RPC's latest ledger moving between calls.
 	ledgers []uint32
@@ -54,6 +59,9 @@ func defaultContract() *fakeContract {
 		claimed:   big.NewInt(5_000_000),
 		balance:   big.NewInt(100_000_000),
 		ledger:    1105,
+
+		tokenSymbol:   "TEST",
+		tokenDecimals: 7,
 	}
 }
 
@@ -118,6 +126,11 @@ func (c *fakeContract) valueOf(call simulatedCall) xdr.ScVal {
 		return i128ScVal(c.claimed)
 	case call.contractID == c.token && call.function == "balance":
 		return i128ScVal(c.balance)
+	case call.contractID == c.token && call.function == "symbol":
+		return stringScVal(c.tokenSymbol)
+	case call.contractID == c.token && call.function == "decimals":
+		v := xdr.Uint32(c.tokenDecimals)
+		return xdr.ScVal{Type: xdr.ScValTypeScvU32, U32: &v}
 	}
 	panic(fmt.Sprintf("unexpected simulation %s.%s", call.contractID, call.function))
 }
@@ -161,6 +174,11 @@ func i128ScVal(n *big.Int) xdr.ScVal {
 		panic(err)
 	}
 	return v
+}
+
+func stringScVal(s string) xdr.ScVal {
+	v := xdr.ScString(s)
+	return xdr.ScVal{Type: xdr.ScValTypeScvString, Str: &v}
 }
 
 func contractError(code int) *stellar.SimulationError {
@@ -402,11 +420,17 @@ func Test_Indexer_Run_aVaultInitializedInsideTheWindowIsNeverSnapshotted(t *test
 	result, err := indexer.Run(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, SnapshotNotNeeded, result.Snapshot)
-	assert.Empty(t, rpcClient.simulations)
+	// The `initialized` event needed no contract read, but the row it just
+	// created has no token metadata yet, so the backfill step reads it in
+	// this same run.
+	assert.Equal(t, TokenMetadataFetched, result.TokenMetadata)
+	assert.Len(t, rpcClient.simulations, 2)
 
 	state, err := models.Vault.GetState(ctx, models.DBConnectionPool, vaultContractID)
 	require.NoError(t, err)
 	assert.Equal(t, data.VaultStateSourceEvents, state.Source)
+	require.NotNil(t, state.TokenSymbol)
+	assert.Equal(t, "TEST", *state.TokenSymbol)
 	assert.False(t, result.Degraded)
 }
 
@@ -686,7 +710,9 @@ func Test_Indexer_Run_aSparseWindowWiderThanOneScanDoesNotSnapshotPrematurely(t 
 	// contract.
 	assert.NotEqual(t, SnapshotTaken, result.Snapshot,
 		"the initialized event is inside the window; the event path must create the row, not a snapshot")
-	assert.Empty(t, rpcClient.simulations, "no contract read should ever have been needed")
+	// No *vault* contract read was needed; the only simulations are the token
+	// metadata backfill against the newly created row.
+	assert.Len(t, rpcClient.simulations, 2, "no vault contract read should ever have been needed")
 
 	state, err := models.Vault.GetState(ctx, models.DBConnectionPool, vaultContractID)
 	require.NoError(t, err, "the initialized event, once reached, must have created the row")
@@ -865,7 +891,10 @@ func Test_Indexer_Run_aClaimAfterAGapIsCorrectedByARefreshFromTheContract(t *tes
 	state, err := models.Vault.GetState(ctx, models.DBConnectionPool, vaultContractID)
 	require.NoError(t, err)
 	require.Equal(t, "3000000", state.TotalAllocated.String())
-	assert.Empty(t, rpcClient.simulations, "the initialized event already seeded the summary; no contract read was needed yet")
+	// The initialized event itself needed no contract read; the two
+	// simulations here are the token metadata backfill against the row it
+	// just seeded.
+	assert.Len(t, rpcClient.simulations, 2, "no vault contract read was needed yet")
 
 	// Time passes. The indexer was stuck, and by the time it resumes, RPC's
 	// retention floor has moved past a *second* registration — for
@@ -997,5 +1026,9 @@ func Test_Indexer_Run_aHealthyVaultNeverAttemptsAPostGapRefresh(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, result.Degraded)
 	assert.NotEqual(t, SnapshotRefreshed, result.Snapshot)
-	assert.Empty(t, rpcClient.simulations)
+	// The row the `initialized` event just created has no token metadata
+	// yet, so the backfill step tries — and, with no contract configured on
+	// this fake RPC, fails — independently of refreshStateAfterGap.
+	assert.Equal(t, TokenMetadataFailed, result.TokenMetadata)
+	assert.Len(t, rpcClient.simulations, 2)
 }

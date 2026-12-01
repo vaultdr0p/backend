@@ -147,7 +147,25 @@ type Result struct {
 	SummaryUpdatesMissed map[EventType]int
 	// Snapshot is what the summary snapshot step did this run.
 	Snapshot SnapshotOutcome
+	// TokenMetadata is what the token symbol/decimals backfill step did this
+	// run.
+	TokenMetadata TokenMetadataOutcome
 }
+
+// TokenMetadataOutcome is what one run's token metadata backfill step did.
+type TokenMetadataOutcome string
+
+const (
+	// TokenMetadataNotNeeded: no summary row yet, or both fields are already
+	// known.
+	TokenMetadataNotNeeded TokenMetadataOutcome = ""
+	// TokenMetadataFetched: at least one of symbol/decimals was read and
+	// stored this run.
+	TokenMetadataFetched TokenMetadataOutcome = "fetched"
+	// TokenMetadataFailed: a summary row exists and is missing at least one
+	// of the two fields, but neither read succeeded this run.
+	TokenMetadataFailed TokenMetadataOutcome = "failed"
+)
 
 // SnapshotOutcome is what one run's summary snapshot step did.
 type SnapshotOutcome string
@@ -261,7 +279,60 @@ func (idx *Indexer) Run(ctx context.Context) (*Result, error) {
 		}
 	}
 
+	idx.backfillTokenMetadataIfMissing(ctx, &result)
+
 	return &result, nil
+}
+
+// backfillTokenMetadataIfMissing reads a vault's token symbol() and
+// decimals() once a summary row for it exists, and again on every later run
+// while either is still unknown (docs/VAULT_DESIGN.md §11).
+//
+// Neither the contract's config nor any event carries a token symbol or
+// decimals, so this is independent of, and runs after, everything else in
+// Run: whether the row was just created by an `initialized` event this tick,
+// by a summary snapshot, or already existed, the check is the same — read
+// the row, and if a field is missing, try to fill it. A failed attempt never
+// fails the run; it is simply retried on a later tick.
+//
+// It shares the summary snapshot's backoff clock (snapshot_next_attempt_at)
+// rather than inventing a parallel one: both are reads of the same RPC
+// endpoint, and retrying this one every tick while that endpoint is already
+// known to be down would only add load without changing the outcome.
+func (idx *Indexer) backfillTokenMetadataIfMissing(ctx context.Context, result *Result) {
+	pool := idx.models.DBConnectionPool
+
+	state, err := idx.models.Vault.GetState(ctx, pool, idx.contractID)
+	if err != nil {
+		// No summary row yet (the common case before bootstrap), or a DB
+		// error reading it: either way there is nothing yet to attach
+		// metadata to, and a DB error here is surfaced on the next call that
+		// actually needs the row. This step is best-effort by design.
+		return
+	}
+	if state.TokenSymbol != nil && state.TokenDecimals != nil {
+		return
+	}
+
+	indexerState, err := idx.models.Vault.GetIndexerState(ctx, pool, idx.contractID)
+	if err != nil {
+		return
+	}
+	if next := indexerState.SnapshotNextAttemptAt; next != nil && idx.now().Before(*next) {
+		return
+	}
+
+	symbol, decimals := FetchTokenMetadata(ctx, idx.rpcClient, state.TokenAddress)
+	if symbol == nil && decimals == nil {
+		result.TokenMetadata = TokenMetadataFailed
+		return
+	}
+
+	if err := idx.models.Vault.UpdateTokenMetadata(ctx, pool, idx.contractID, symbol, decimals); err != nil {
+		log.Ctx(ctx).Warnf("vault %s: storing token metadata failed: %v", idx.contractID, err)
+		return
+	}
+	result.TokenMetadata = TokenMetadataFetched
 }
 
 // snapshotIfMissing creates the vault summary from contract state when the
