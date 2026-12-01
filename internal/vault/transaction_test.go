@@ -302,7 +302,10 @@ func Test_TransactionBuilder_Build_summaryDescribesWhatIsEncoded(t *testing.T) {
 	// The summary is built from the same values as the envelope, so what the
 	// user is shown cannot drift from what they sign — which is the whole
 	// point of a confirmation screen.
-	deadline := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	// Relative to time.Now(), not a fixed calendar date: this test asserts
+	// is_expired is "false", so a hardcoded date eventually arrives and
+	// flips it to true out of nowhere.
+	deadline := time.Now().Add(24 * time.Hour)
 	ctx, rpcClient, _, builder := newBuilderTest(t, deadline)
 
 	amount := data.NewVaultAmount(25_000_000)
