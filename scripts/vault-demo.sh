@@ -24,7 +24,6 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 DEV_DIR="$REPO_ROOT/dev"
 STATE_DIR="$DEV_DIR/.vaultdemo"
 ENV_FILE="$STATE_DIR/.env"
-FRONTEND_PID_FILE="$STATE_DIR/frontend.pid"
 FRONTEND_LOG_FILE="$STATE_DIR/frontend.log"
 
 PROJECT="vaultdemo"
@@ -213,12 +212,14 @@ wait_for_health() {
 }
 
 admin_curl() {
-  local method="$1" path="$2" api_port admin_account admin_api_key
+  # The admin API (tenant management) listens on ADMIN_PORT, a separate port
+  # from the dashboard/API traffic on PORT.
+  local method="$1" path="$2" admin_port admin_account admin_api_key
   shift 2
-  api_port="$(env_value PORT)"
+  admin_port="$(env_value ADMIN_PORT)"
   admin_account="$(env_value ADMIN_ACCOUNT)"
   admin_api_key="$(env_value ADMIN_API_KEY)"
-  curl -sf -u "$admin_account:$admin_api_key" -X "$method" "http://localhost:$api_port$path" "$@"
+  curl -sf -u "$admin_account:$admin_api_key" -X "$method" "http://localhost:$admin_port$path" "$@"
 }
 
 # Idempotent: skips creation if the tenant already exists, and polls until
@@ -366,8 +367,14 @@ EOF
 # Frontend dev server
 # ---------------------------------------------------------------------------
 
+# Matched by the exact invocation below, not by the pid this script happened
+# to capture at launch: `yarn start` forks a `sh -c "yarn git-info && vite
+# ..."` child, which forks vite as *its* child, so `$!` right after `yarn
+# start &` is the yarn CLI process, not vite — and yarn exits once vite is
+# up, orphaning it under whatever reaps it. Killing that stale pid later is
+# a silent no-op, so neither this nor stop_frontend rely on it.
 frontend_is_running() {
-  [ -f "$FRONTEND_PID_FILE" ] && kill -0 "$(cat "$FRONTEND_PID_FILE")" 2>/dev/null
+  pgrep -f "vite --port $DEFAULT_FRONTEND_PORT" >/dev/null 2>&1
 }
 
 start_frontend() {
@@ -380,7 +387,7 @@ start_frontend() {
   fi
 
   if frontend_is_running; then
-    log "vault-demo: frontend dev server already running (pid $(cat "$FRONTEND_PID_FILE"))."
+    log "vault-demo: frontend dev server already running."
     return
   fi
 
@@ -414,7 +421,6 @@ EOF
   (
     cd "$FRONTEND_DIR"
     nohup yarn start --port "$frontend_port" >"$FRONTEND_LOG_FILE" 2>&1 &
-    echo $! >"$FRONTEND_PID_FILE"
   )
 
   local attempt
@@ -430,10 +436,9 @@ EOF
 
 stop_frontend() {
   if frontend_is_running; then
-    log "vault-demo: stopping the frontend dev server (pid $(cat "$FRONTEND_PID_FILE"))..."
-    kill "$(cat "$FRONTEND_PID_FILE")" 2>/dev/null || true
+    log "vault-demo: stopping the frontend dev server..."
+    pkill -f "vite --port $DEFAULT_FRONTEND_PORT" 2>/dev/null || true
   fi
-  rm -f "$FRONTEND_PID_FILE"
 }
 
 # ---------------------------------------------------------------------------
@@ -498,7 +503,7 @@ cmd_status() {
   fi
 
   if frontend_is_running; then
-    echo "Frontend: running (pid $(cat "$FRONTEND_PID_FILE")), http://localhost:$DEFAULT_FRONTEND_PORT"
+    echo "Frontend: running, http://localhost:$DEFAULT_FRONTEND_PORT"
   else
     echo "Frontend: not running"
   fi
