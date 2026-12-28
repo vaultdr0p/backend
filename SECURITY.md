@@ -31,6 +31,14 @@ The vault's Soroban contract lives in
 [`vaultdr0p/contract`](https://github.com/vaultdr0p/contract) and is unaudited
 and testnet-only on the same terms.
 
+## Automated scans
+
+- **govulncheck** checks the Go module on pull requests that change Go code, `go.mod` or `go.sum`, and every Monday. Run it locally with `make govulncheck`.
+- **cargo audit** checks `contracts/` on every pull request, in the Contract Build workflow. Run it locally with `cd contracts && cargo audit`.
+- **CodeQL** (GitHub default setup) scans the code on pull requests and weekly.
+
+Accepted findings that cannot be fixed by an upgrade are listed, with a justification and a revisit date, in `.govulncheck-ignore` and `contracts/.cargo/audit.toml`.
+
 ## Reporting a vulnerability
 
 **Report privately. Do not open a public issue for a security problem.**

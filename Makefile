@@ -14,7 +14,7 @@ export PATH := $(GOPATH_BIN):$(PATH)
 
 # Always run these targets (they don't create files named after the target)
 .PHONY: docker-build docker-push go-install setup go-install-tools \
-	go-test go-lint go-shadow go-mod go-deadcode go-goimports go-build go-check ci
+	go-test go-lint go-shadow go-mod go-deadcode go-goimports go-build go-check ci govulncheck
 
 docker-build:
 	$(SUDO) docker build -f Dockerfile.development --pull --label org.opencontainers.image.created="$(BUILD_DATE)" -t $(TAG) --build-arg GIT_COMMIT=$(LABEL) .
@@ -71,6 +71,12 @@ go-mod:
 	@echo "📦 Verifying Go modules..."
 	./gomod.sh
 	@echo "✅ Module verification completed successfully"
+
+govulncheck:
+	@echo ""
+	@echo "🔒 Checking Go dependencies for known vulnerabilities..."
+	@command -v govulncheck >/dev/null || go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+	./scripts/govulncheck.sh
 
 go-deadcode:
 	@echo ""
