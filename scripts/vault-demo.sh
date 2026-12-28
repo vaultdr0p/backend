@@ -307,7 +307,7 @@ ensure_admin_user() {
   if create_output=$(compose exec -T sdp-api sh -c \
     "./stellar-disbursement-platform auth add-user '$email' Vault Demo --owner --roles owner --tenant-id '$tid' --database-url 'postgres://postgres@db:5432/$(env_value DATABASE_NAME)?sslmode=disable'" 2>&1); then
     : # created
-  elif ! printf '%s' "$create_output" | grep -qi "already exists"; then
+  elif ! grep -qi "already exists" <<<"$create_output"; then
     log "$create_output"
     die "could not create the admin user row."
   fi
