@@ -1,0 +1,23 @@
+# Read by scripts/govulncheck.sh (the govulncheck workflow, and `make govulncheck`).
+# One Go vulnerability ID per line; everything after `#` is ignored. Each entry
+# needs a justification, the advisory URL and a revisit date. Only reachable
+# findings fail the check, so list an ID here only after confirming it cannot be
+# fixed by an upgrade.
+
+# GO-2026-4316 (GHSA-mqqf-5wvp-8fh8) - https://pkg.go.dev/vuln/GO-2026-4316
+# Open redirect in the RedirectSlashes middleware of github.com/go-chi/chi.
+# No fixed version exists for chi v0-v4 (v5 is affected only in 5.2.2-5.2.3; checked
+# 2026-12-28).
+#
+# chi v4.1.2+incompatible is not ours: it arrives indirectly through
+# github.com/stellar/go-stellar-sdk/support/http (httpdecode, mux, logging
+# middleware), and every go-stellar-sdk release up to v0.9.0 still requires it.
+# Our own code imports only github.com/go-chi/chi/v5 (v5.5.0, outside the
+# affected 5.2.2-5.2.3 range). Neither this repo nor go-stellar-sdk references
+# RedirectSlashes from any chi version; govulncheck reports the finding only
+# because the advisory lists no symbols for v0-v4, so any use of the module
+# counts as a call.
+#
+# Revisit 2027-03-31, or sooner if go-stellar-sdk moves to chi/v5 (then drop
+# this entry) or if this repo starts using chi v4's middleware package.
+GO-2026-4316

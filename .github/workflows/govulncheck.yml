@@ -1,0 +1,47 @@
+# Checks the Go module for known vulnerabilities that our code reaches.
+# Accepted, unfixable findings are documented in .govulncheck-ignore.
+# Run locally with `make govulncheck`.
+name: govulncheck
+
+on:
+  pull_request:
+    paths:
+      - "**.go"
+      - go.mod
+      - go.sum
+      - .govulncheck-ignore
+      - scripts/govulncheck.sh
+      - .github/workflows/govulncheck.yml
+  schedule:
+    - cron: "17 6 * * 1" # Mondays 06:17 UTC, to catch advisories published since the last change
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  govulncheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The release image builds with golang:1.27-alpine (latest 1.27.x), so
+      # check the standard library that actually ships.
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: "1.27"
+          check-latest: true
+          cache-dependency-path: go.sum
+
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+
+      - name: Run govulncheck
+        run: ./scripts/govulncheck.sh
